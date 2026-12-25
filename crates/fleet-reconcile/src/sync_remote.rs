@@ -26,6 +26,7 @@ pub const SYNC_FILES: &[&str] = &[
     "fleet.schema.json",
     "secrets.json",
     "secrets.schema.json",
+    "mcp.json",
     ".fleet-rev",
 ];
 
@@ -88,15 +89,23 @@ fn local_only_skills(agents_dir: &Path) -> Vec<String> {
     cfg.skills.map(|s| s.local_only).unwrap_or_default()
 }
 
-fn skill_exclude_args(local_only: &[String]) -> Vec<String> {
+fn local_only_tools(agents_dir: &Path) -> Vec<String> {
+    let path = agents_dir.join("fleet.json");
+    let Ok(cfg) = fleet_core::FleetConfig::load(path) else {
+        return Vec::new();
+    };
+    cfg.tools_local_only
+}
+
+fn dir_exclude_args(local_only: &[String]) -> Vec<String> {
     let mut args = vec![
         "--exclude".to_string(),
         ".DS_Store".to_string(),
         "--exclude".to_string(),
         "__pycache__".to_string(),
     ];
-    for skill in local_only {
-        let trimmed = skill.trim().trim_end_matches('/');
+    for entry in local_only {
+        let trimmed = entry.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             args.push("--exclude".to_string());
             args.push(format!("{trimmed}/"));
@@ -149,7 +158,7 @@ pub fn sync_remote(agents_dir: &Path, host_name: &str, ssh_host: &str) -> Remote
     if skills_dir.is_dir() {
         let local_only = local_only_skills(agents_dir);
         let mut skill_args = vec!["-azL".to_string(), "--delete".to_string()];
-        skill_args.extend(skill_exclude_args(&local_only));
+        skill_args.extend(dir_exclude_args(&local_only));
         skill_args.extend([
             "-e".to_string(),
             ssh_e.clone(),
@@ -166,22 +175,18 @@ pub fn sync_remote(agents_dir: &Path, host_name: &str, ssh_host: &str) -> Remote
         }
     }
 
-    // 3. Sync tools/ directory (excluding env-tools/).
+    // 3. Sync tools/ directory (excluding toolsLocalOnly from fleet.json).
     let tools_dir = agents_dir.join("tools");
     if tools_dir.is_dir() {
-        let tool_args = vec![
-            "-az".to_string(),
-            "--exclude".to_string(),
-            ".DS_Store".to_string(),
-            "--exclude".to_string(),
-            "__pycache__".to_string(),
-            "--exclude".to_string(),
-            "env-tools/".to_string(),
+        let local_only = local_only_tools(agents_dir);
+        let mut tool_args = vec!["-az".to_string()];
+        tool_args.extend(dir_exclude_args(&local_only));
+        tool_args.extend([
             "-e".to_string(),
             ssh_e.clone(),
             format!("{}/", tools_dir.display()),
             format!("{ssh_host}:~/.agents/tools/"),
-        ];
+        ]);
         let (tools_ok, tools_out) = run_rsync(&tool_args, Duration::from_secs(60));
         if !tools_ok {
             return RemoteSyncResult {
@@ -189,6 +194,35 @@ pub fn sync_remote(agents_dir: &Path, host_name: &str, ssh_host: &str) -> Remote
                 ok: false,
                 output: format!("rsync tools failed: {}", tools_out.trim()),
             };
+        }
+    }
+
+    // 3b. Sync custom icons directories (icons/ and ui/src/icons/) if present.
+    for rel in ["icons", "ui/src/icons"] {
+        let dir = agents_dir.join(rel);
+        if dir.is_dir() {
+            let _ = run_ssh(
+                ssh_host,
+                &format!("mkdir -p ~/.agents/{rel}"),
+                Duration::from_secs(10),
+            );
+            let icon_args = vec![
+                "-az".to_string(),
+                "--exclude".to_string(),
+                ".DS_Store".to_string(),
+                "-e".to_string(),
+                ssh_e.clone(),
+                format!("{}/", dir.display()),
+                format!("{ssh_host}:~/.agents/{rel}/"),
+            ];
+            let (icons_ok, icons_out) = run_rsync(&icon_args, Duration::from_secs(60));
+            if !icons_ok {
+                return RemoteSyncResult {
+                    host: host_name.to_string(),
+                    ok: false,
+                    output: format!("rsync {rel} failed: {}", icons_out.trim()),
+                };
+            }
         }
     }
 

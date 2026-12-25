@@ -1,0 +1,5 @@
+{
+  "worktree": {
+    "setup": "pnpm --dir ui install --frozen-lockfile && cargo fetch"
+  }
+}

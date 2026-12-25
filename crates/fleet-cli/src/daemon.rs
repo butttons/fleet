@@ -133,9 +133,18 @@ pub fn probe_to_observed_host(probe: LocalProbeResult, updated_at_ms: i64) -> Ob
         })
         .collect();
 
+    let shell = Some(fleet_core::DoctorShellState {
+        default: probe.shell.default,
+        version: probe.shell.version,
+        theme: probe.shell.theme,
+        plugins: probe.shell.plugins,
+    });
+
     ObservedHost {
         host: probe.host_name,
+        os: Some(probe.os),
         agents_rev: probe.agents_rev,
+        shell,
         versions,
         auth: probe.auth,
         services,

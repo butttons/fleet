@@ -7,10 +7,8 @@ use anyhow::{Context, Result, bail};
 use fleet_core::FleetConfig;
 use fleet_reconcile::{SSH_DEFAULT_OPTS, shell_quote};
 
-/// Supported tools for `fleet upgrade`, in execution order.
-pub const UPGRADE_TOOL_ORDER: &[&str] = &[
-    "pi", "agy", "claude", "paseo", "rex", "opencode", "deadbolt",
-];
+/// Supported tools for `fleet upgrade`, in execution order (re-exported from `fleet-core`).
+pub const UPGRADE_TOOL_ORDER: &[&str] = fleet_core::DEFAULT_UPGRADE_TOOLS;
 
 const UPGRADE_SCRIPT: &str = r#"
 set -u

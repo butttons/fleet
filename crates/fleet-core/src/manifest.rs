@@ -42,13 +42,127 @@ impl Default for Paths {
     }
 }
 
-/// Pinned harness and tool versions from `fleet.json`.
+/// Pinned ADE, harness, tool, toolchain, and per-OS versions from `fleet.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct VersionsConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ades: BTreeMap<String, String>,
     #[serde(default)]
     pub harnesses: BTreeMap<String, String>,
     #[serde(default)]
     pub tools: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub toolchains: BTreeMap<String, String>,
+    #[serde(
+        default,
+        rename = "toolsByOs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub tools_by_os: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(
+        default,
+        rename = "versionArgs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub version_args: BTreeMap<String, Vec<String>>,
+}
+
+fn normalize_os_key(os: &str) -> String {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" => "darwin".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl VersionsConfig {
+    /// Returns the CLI arguments used to query the version of `tool`.
+    ///
+    /// Respects per-tool `versionArgs` overrides in `fleet.json`, falling back to
+    /// a tiny built-in exception map for non-standard flags and `["--version"]` otherwise.
+    pub fn version_args_for(&self, tool: &str) -> Vec<String> {
+        if let Some(args) = self.version_args.get(tool)
+            && !args.is_empty()
+        {
+            return args.clone();
+        }
+        match tool {
+            "go" => vec!["version".to_string()],
+            "rex" => vec!["--version".to_string()],
+            "tmux" | "ssh" => vec!["-V".to_string()],
+            _ => vec!["--version".to_string()],
+        }
+    }
+
+    /// Merges pinned versions from `ades`, `harnesses`, `tools`, `toolchains`,
+    /// and (when `os` is non-empty) `toolsByOs[os]`.
+    pub fn pinned_versions_for_os(&self, os: &str) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        for map in [&self.ades, &self.harnesses, &self.tools, &self.toolchains] {
+            for (k, v) in map {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        let norm_os = normalize_os_key(os);
+        if !norm_os.is_empty() {
+            for (os_key, os_map) in &self.tools_by_os {
+                if normalize_os_key(os_key) == norm_os {
+                    for (k, v) in os_map {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        merged
+    }
+
+    /// Returns sorted `(binary, version_args)` pairs for all tools declared in
+    /// `ades`, `harnesses`, `tools`, `toolchains`, and `toolsByOs[os]`.
+    pub fn all_probe_targets(&self, os: &str) -> Vec<(String, Vec<String>)> {
+        let mut names = BTreeSet::new();
+        for map in [&self.ades, &self.harnesses, &self.tools, &self.toolchains] {
+            for k in map.keys() {
+                names.insert(k.clone());
+            }
+        }
+        let norm_os = normalize_os_key(os);
+        if !norm_os.is_empty() {
+            for (os_key, os_map) in &self.tools_by_os {
+                if normalize_os_key(os_key) == norm_os {
+                    for k in os_map.keys() {
+                        names.insert(k.clone());
+                    }
+                }
+            }
+        } else {
+            for os_map in self.tools_by_os.values() {
+                for k in os_map.keys() {
+                    names.insert(k.clone());
+                }
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let args = self.version_args_for(&name);
+                (name, args)
+            })
+            .collect()
+    }
+}
+
+/// Optional declarative `shell` section in `fleet.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellConfig {
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub framework: String,
+    #[serde(default)]
+    pub theme: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(rename = "autoUpdate", default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 /// Optional Paseo UI metadata for a profile.
@@ -152,8 +266,12 @@ pub struct Host {
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(rename = "workDir")]
+    #[serde(rename = "workDir", default)]
     pub work_dir: String,
     #[serde(default)]
     pub harnesses: Vec<String>,
@@ -187,15 +305,25 @@ pub struct ProjectInstance {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Project entry in `fleet.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Project {
+    #[serde(default)]
     pub group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default)]
     pub visibility: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -287,24 +415,6 @@ pub struct GitSigningConfig {
     pub host_keys: BTreeMap<String, String>,
 }
 
-/// Declarative co-author metadata for a single agent harness.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct GitCoAuthorHarness {
-    pub label: String,
-    pub email: String,
-}
-
-/// Declarative automatic `Co-authored-by` stamping config in `fleet.json`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct GitCoAuthorConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default, rename = "skipPublic")]
-    pub skip_public: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub harnesses: BTreeMap<String, GitCoAuthorHarness>,
-}
-
 /// Optional declarative `git` section in `fleet.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitConfig {
@@ -312,8 +422,6 @@ pub struct GitConfig {
     pub user: Option<GitUserConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<GitSigningConfig>,
-    #[serde(rename = "coAuthor", default, skip_serializing_if = "Option::is_none")]
-    pub co_author: Option<GitCoAuthorConfig>,
 }
 
 /// Optional declarative `skills` section in `fleet.json`.
@@ -326,8 +434,16 @@ pub struct SkillsConfig {
 /// Represents `~/.agents/fleet.json` with preserved host/project order and raw JSON.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FleetConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolConfig>,
+    #[serde(
+        default,
+        rename = "toolsLocalOnly",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub tools_local_only: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,13 +517,61 @@ impl FleetConfig {
         serde_json::Value::Object(out)
     }
 
-    /// Merges pinned harness and tool versions into a single sorted map.
+    /// Merges cross-platform pinned versions (`ades`, `harnesses`, `tools`, `toolchains`).
     pub fn pinned_versions(&self) -> BTreeMap<String, String> {
-        let mut merged = self.versions.harnesses.clone();
-        for (k, v) in &self.versions.tools {
-            merged.insert(k.clone(), v.clone());
+        self.versions.pinned_versions_for_os("")
+    }
+
+    /// Merges pinned versions including `toolsByOs[os]`.
+    pub fn pinned_versions_for_os(&self, os: &str) -> BTreeMap<String, String> {
+        self.versions.pinned_versions_for_os(os)
+    }
+
+    /// Returns all probe targets `(binary, version_args)` for `os`, unioning
+    /// `versions.*` categories with all `hosts.<h>.harnesses` keys.
+    pub fn all_probe_targets(&self, os: &str) -> Vec<(String, Vec<String>)> {
+        let mut names: BTreeSet<String> = self
+            .versions
+            .all_probe_targets(os)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        for host in self.hosts.values() {
+            for h in &host.harnesses {
+                if !h.is_empty() {
+                    names.insert(h.clone());
+                }
+            }
         }
-        merged
+        names
+            .into_iter()
+            .map(|name| {
+                let args = self.versions.version_args_for(&name);
+                (name, args)
+            })
+            .collect()
+    }
+
+    /// Resolves a human-readable account label for a host and slot (used in doctor hints).
+    pub fn resolve_account_label(&self, host: &Host, slot: &str) -> String {
+        let Some(Some(acc_id)) = host.accounts.get(slot) else {
+            return String::new();
+        };
+        if acc_id.is_empty() {
+            return String::new();
+        }
+        if let Some(acc) = self.accounts.get(acc_id) {
+            if !acc.identity.is_empty() {
+                let mut label = acc.identity.clone();
+                if slot == "pi" && host.exe_gateway {
+                    label.push_str(" (+ exe-gw)");
+                } else if let Some(plan) = acc.plan.as_deref().filter(|s| !s.is_empty()) {
+                    label.push_str(&format!(" [{plan}]"));
+                }
+                return label;
+            }
+        }
+        acc_id.clone()
     }
 
     /// Returns the ordered list of target host names for a project.
@@ -516,7 +680,12 @@ impl FleetConfig {
         }
         for name in order {
             if let Some(h) = self.hosts.get(*name)
-                && h.aliases.iter().any(|a| a.eq_ignore_ascii_case(&short))
+                && (h.aliases.iter().any(|a| a.eq_ignore_ascii_case(&short))
+                    || h.hostname.as_deref().is_some_and(|hn| {
+                        let hn_short = hn.split('.').next().unwrap_or(hn);
+                        hn.eq_ignore_ascii_case(hostname.trim())
+                            || hn_short.eq_ignore_ascii_case(&short)
+                    }))
             {
                 let mut h = h.clone();
                 h.name = (*name).to_string();
@@ -862,56 +1031,85 @@ impl SecretsConfig {
 
 /// Returns the expected filesystem path for a project on a given host.
 pub fn expected_project_dest(name: &str, proj: &Project, host: &Host) -> String {
+    let home = host.home.as_deref().filter(|s| !s.is_empty());
+    let expand = |p: &str| -> String {
+        if let Some(h) = home {
+            if let Some(rest) = p.strip_prefix("~/") {
+                return format!("{}/{}", h.trim_end_matches('/'), rest);
+            } else if p == "~" {
+                return h.to_string();
+            }
+        }
+        p.to_string()
+    };
+
     let rel = proj
         .host_paths
         .get(&host.name)
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(name);
-    if rel.starts_with('/') || Path::new(rel).is_absolute() {
-        return rel.to_string();
+    let expanded_rel = expand(rel);
+    if expanded_rel.starts_with('/') || Path::new(&expanded_rel).is_absolute() {
+        return expanded_rel;
     }
-    let base = host.work_dir.trim_end_matches('/');
-    let rel = rel.trim_start_matches('/');
-    if base.is_empty() {
-        rel.to_string()
+    let base_raw = if !host.work_dir.is_empty() {
+        expand(&host.work_dir)
+    } else if let Some(h) = home {
+        h.to_string()
     } else {
-        format!("{base}/{rel}")
+        String::new()
+    };
+    let base = base_raw.trim_end_matches('/');
+    let rel_clean = expanded_rel.trim_start_matches('/');
+    if base.is_empty() {
+        rel_clean.to_string()
+    } else {
+        format!("{base}/{rel_clean}")
     }
 }
 
-/// Extracts `owner/repo` in lowercase from a `github.com` or `github.int.exe.xyz` remote URL.
+/// Extracts `owner/repo` (or nested `group/subgroup/repo`) in lowercase from any
+/// `scheme://[user@]host[:port]/owner/repo(.git)` or `user@host:owner/repo(.git)` remote URL.
 pub fn normalize_repo(url: &str) -> String {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let lower = trimmed.to_ascii_lowercase();
-    let hosts = ["github.int.exe.xyz", "github.com"];
-    for host in hosts {
-        let mut search_from = 0;
-        while let Some(rel_idx) = lower[search_from..].find(host) {
-            let idx = search_from + rel_idx;
-            let after_idx = idx + host.len();
-            if after_idx < lower.len() {
-                let sep = lower.as_bytes()[after_idx];
-                if sep == b':' || sep == b'/' {
-                    let rest = &lower[after_idx + 1..];
-                    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-                    let mut parts = rest.split('/');
-                    if let (Some(owner), Some(repo), None) =
-                        (parts.next(), parts.next(), parts.next())
-                        && !owner.is_empty()
-                        && !repo.is_empty()
-                    {
-                        return format!("{owner}/{repo}");
-                    }
-                }
-            }
-            search_from = idx + host.len();
+
+    let path_part = if let Some(scheme_idx) = lower.find("://") {
+        let after_scheme = &lower[scheme_idx + 3..];
+        let Some(slash_idx) = after_scheme.find('/') else {
+            return String::new();
+        };
+        let host_part = &after_scheme[..slash_idx];
+        if host_part.is_empty() {
+            return String::new();
         }
+        &after_scheme[slash_idx + 1..]
+    } else if let Some(at_idx) = lower.find('@') {
+        let after_at = &lower[at_idx + 1..];
+        let Some(colon_idx) = after_at.find(':') else {
+            return String::new();
+        };
+        if colon_idx == 0 {
+            return String::new();
+        }
+        &after_at[colon_idx + 1..]
+    } else {
+        return String::new();
+    };
+
+    let clean = path_part.trim_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    let clean = clean.trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+        parts.join("/")
+    } else {
+        String::new()
     }
-    String::new()
 }
 
 fn local_hostname() -> Option<String> {

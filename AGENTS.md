@@ -11,7 +11,7 @@ Repository guide for AI coding agents and contributors working in `fleet`.
 | Path | Responsibility |
 | --- | --- |
 | `crates/fleet-core` | Single source of truth for `fleet.json` (`FleetConfig`), `secrets.json` (`SecretsConfig`), `Paths`, `expected_project_dest`, `normalize_repo`, `matches_host_scope`, and mesh/telemetry wire types (`ObservedHost`, `RepoSignal`, etc.). |
-| `crates/fleet-reconcile` | Local & SSH reconciliation: `SYSTEM.md` symlinks, harness/MCP/settings sync, `tools` file/JSON/TOML-merge rendering with `{{ deadbolt://... }}` templates, git identity/signing/co-author shim (`FLEET_NO_COAUTHOR=1`), Paseo plugin syncing, safe fast-forward project pulls, and host probing. |
+| `crates/fleet-reconcile` | Local & SSH reconciliation: `SYSTEM.md` symlinks, harness/MCP/settings sync, `tools` file/JSON/TOML-merge rendering with `{{ deadbolt://... }}` templates, git identity/signing, Paseo plugin syncing, safe fast-forward project pulls, and host probing. |
 | `crates/fleet-mesh` | Peer-to-peer iroh mesh node (`iroh`, `iroh-docs`, `iroh-blobs`, `iroh-gossip`, `iroh-tickets`) for live `ObservedHost` snapshots, desired-config publishing, and repo-push signals. |
 | `crates/fleet-ui` | Axum HTTP server (`127.0.0.1:4173` by default) serving `ui/dist`, `/api/snapshot`, SSE updates, and Deadbolt vault endpoints. |
 | `crates/fleet-cli` | Unified `fleet` binary dispatching all CLI subcommands (`validate`, `sync`, `status`, `doctor`, `projects`, `secrets`, `ui`, `daemon`, `service`, `upgrade`, `accounts`, mesh commands). |

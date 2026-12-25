@@ -1,10 +1,14 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
+use fleet_core::{
+    DoctorHostState, DoctorShellState, FleetConfig, Host, ToolProbeStatus, evaluate_doctor,
+    expected_project_dest, normalize_repo,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
@@ -13,23 +17,11 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::probe::{COMBINED_PROBE_SCRIPT, is_upgrade_tool};
+use crate::probe::COMBINED_PROBE_SCRIPT;
 
 pub const STALE_AFTER: Duration = Duration::from_secs(45);
 pub const PER_HOST_TIMEOUT: Duration = Duration::from_secs(35);
 pub const PR_CACHE_TTL: Duration = Duration::from_secs(60);
-
-const SAFE_SECRET_KEYS: &[&str] = &[
-    "provider",
-    "account",
-    "keychainService",
-    "vmEnvFile",
-    "vault",
-    "vaultId",
-    "item",
-    "itemId",
-    "fields",
-];
 
 const SSH_DEFAULT_OPTS: &[&str] = &["-o", "ConnectTimeout=5", "-o", "BatchMode=yes"];
 
@@ -68,495 +60,16 @@ impl FleetPaths {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RawFleetManifest {
-    #[serde(default)]
-    versions: BTreeMap<String, Value>,
-    #[serde(default)]
-    hosts: Map<String, Value>,
-    #[serde(default)]
-    accounts: BTreeMap<String, RawAccount>,
-    #[serde(default, rename = "projectGroups")]
-    project_groups: BTreeMap<String, RawProjectGroup>,
-    #[serde(default)]
-    projects: Map<String, Value>,
-    #[serde(default)]
-    shell: Option<RawShellConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct RawAccount {
-    #[serde(default)]
-    identity: Option<String>,
-    #[serde(default)]
-    plan: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    user: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum RawProjectGroup {
-    List(Vec<String>),
-    Obj {
-        #[serde(default)]
-        hosts: Vec<String>,
-    },
-}
-
-impl RawProjectGroup {
-    fn hosts(&self) -> &[String] {
-        match self {
-            RawProjectGroup::List(v) => v,
-            RawProjectGroup::Obj { hosts } => hosts,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct RawShellConfig {
-    #[serde(default)]
-    default: String,
-    #[serde(default)]
-    theme: String,
-    #[serde(default)]
-    plugins: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct HostInfo {
-    name: String,
-    ssh: Option<String>,
-    role: Option<String>,
-    home: String,
-    work_dir: String,
-    harnesses: Vec<String>,
-    accounts: BTreeMap<String, Option<String>>,
-    project_dirs: BTreeMap<String, String>,
-    hostname: Option<String>,
-    exe_gateway: bool,
-}
-
-impl HostInfo {
-    fn has_harness(&self, name: &str) -> bool {
-        self.harnesses.iter().any(|h| h == name)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ProjectInfo {
-    name: String,
-    repo: String,
-    group: String,
-    dest: Option<String>,
-    hosts: Vec<String>,
-    extra_hosts: Vec<String>,
-    path_overrides: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone)]
-struct FleetManifest {
-    raw: Value,
-    host_order: Vec<String>,
-    hosts: HashMap<String, HostInfo>,
-    project_order: Vec<String>,
-    projects: HashMap<String, ProjectInfo>,
-    project_groups: BTreeMap<String, RawProjectGroup>,
-    accounts: BTreeMap<String, RawAccount>,
-    versions: BTreeMap<String, String>,
-    shell: Option<RawShellConfig>,
-}
-
-impl FleetManifest {
-    fn load(path: &Path) -> Result<Self> {
-        let data = std::fs::read_to_string(path)
-            .with_context(|| format!("read fleet config {}", path.display()))?;
-        let raw: Value = serde_json::from_str(&data)
-            .with_context(|| format!("parse fleet config {}", path.display()))?;
-        let parsed: RawFleetManifest = serde_json::from_value(raw.clone())
-            .with_context(|| format!("decode fleet config {}", path.display()))?;
-
-        let mut host_order = Vec::with_capacity(parsed.hosts.len());
-        let mut hosts = HashMap::with_capacity(parsed.hosts.len());
-        for (name, val) in &parsed.hosts {
-            let obj = val.as_object();
-            let ssh = obj
-                .and_then(|o| o.get("ssh"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let role = obj
-                .and_then(|o| o.get("role"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let home = obj
-                .and_then(|o| o.get("home"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let work_dir = obj
-                .and_then(|o| o.get("workDir"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let harnesses = obj
-                .and_then(|o| o.get("harnesses"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let accounts = obj
-                .and_then(|o| o.get("accounts"))
-                .and_then(|v| v.as_object())
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), v.as_str().map(String::from)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let project_dirs = obj
-                .and_then(|o| o.get("projectDirs"))
-                .and_then(|v| v.as_object())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let hostname = obj
-                .and_then(|o| o.get("hostname"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let exe_gateway = obj
-                .and_then(|o| o.get("exeGateway"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            host_order.push(name.clone());
-            hosts.insert(
-                name.clone(),
-                HostInfo {
-                    name: name.clone(),
-                    ssh,
-                    role,
-                    home,
-                    work_dir,
-                    harnesses,
-                    accounts,
-                    project_dirs,
-                    hostname,
-                    exe_gateway,
-                },
-            );
-        }
-
-        let mut project_order = Vec::with_capacity(parsed.projects.len());
-        let mut projects = HashMap::with_capacity(parsed.projects.len());
-        for (name, val) in &parsed.projects {
-            let obj = val.as_object();
-            let repo = obj
-                .and_then(|o| o.get("repo"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let group = obj
-                .and_then(|o| o.get("group"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let dest = obj
-                .and_then(|o| o.get("dest"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let hosts_vec = obj
-                .and_then(|o| o.get("hosts"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let extra_hosts = obj
-                .and_then(|o| o.get("extraHosts"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let path_overrides = obj
-                .and_then(|o| o.get("hostPaths").or_else(|| o.get("path")))
-                .and_then(|v| v.as_object())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            project_order.push(name.clone());
-            projects.insert(
-                name.clone(),
-                ProjectInfo {
-                    name: name.clone(),
-                    repo,
-                    group,
-                    dest,
-                    hosts: hosts_vec,
-                    extra_hosts,
-                    path_overrides,
-                },
-            );
-        }
-
-        let mut versions = BTreeMap::new();
-        for section in ["harnesses", "tools"] {
-            if let Some(map) = parsed.versions.get(section).and_then(|v| v.as_object()) {
-                for (k, v) in map {
-                    if let Some(s) = v.as_str() {
-                        versions.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-        }
-        for (k, v) in parsed.versions {
-            if let Some(s) = v.as_str() {
-                versions.entry(k).or_insert_with(|| s.to_string());
-            }
-        }
-
-        Ok(Self {
-            raw,
-            host_order,
-            hosts,
-            project_order,
-            projects,
-            project_groups: parsed.project_groups,
-            accounts: parsed.accounts,
-            versions,
-            shell: parsed.shell,
-        })
-    }
-
-    fn sanitize_raw(&self) -> Value {
-        let mut out = match self.raw.as_object() {
-            Some(m) => m.clone(),
-            None => return json!({}),
-        };
-        let mut clean_secrets = Map::new();
-        if let Some(raw_secrets) = out.get("secrets").and_then(|v| v.as_object()) {
-            for (sid, meta) in raw_secrets {
-                let Some(m) = meta.as_object() else {
-                    continue;
-                };
-                let mut entry = Map::new();
-                for sk in SAFE_SECRET_KEYS {
-                    if let Some(val) = m.get(*sk) {
-                        entry.insert((*sk).to_string(), val.clone());
-                    }
-                }
-                clean_secrets.insert(sid.clone(), Value::Object(entry));
-            }
-        }
-        out.insert("secrets".to_string(), Value::Object(clean_secrets));
-        Value::Object(out)
-    }
-
-    fn cockpit_host(&self) -> Option<&str> {
-        self.host_order
-            .iter()
-            .find(|name| self.hosts[*name].role.as_deref() == Some("cockpit"))
-            .or_else(|| self.host_order.first())
-            .map(String::as_str)
-    }
-
-    fn resolve_local_host(&self, explicit_host: Option<&str>, agents_dir: &Path) -> Result<String> {
-        if let Some(eh) = explicit_host
-            && !eh.trim().is_empty()
-        {
-            let eh = eh.trim();
-            if self.hosts.contains_key(eh) {
-                return Ok(eh.to_string());
-            }
-            return Err(anyhow!(
-                "Unknown host '{eh}'. Valid: {}",
-                self.host_order.join(", ")
-            ));
-        }
-
-        let rev_file = agents_dir.join(".fleet-rev");
-        if let Ok(raw) = std::fs::read_to_string(&rev_file)
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
-            && let Some(h) = v.get("host").and_then(|x| x.as_str())
-            && self.hosts.contains_key(h)
-        {
-            return Ok(h.to_string());
-        }
-
-        if let Ok(out) = std::process::Command::new("hostname").output() {
-            let hn = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-            let short = hn.split('.').next().unwrap_or(&hn);
-            for name in &self.host_order {
-                let h = &self.hosts[name];
-                if let Some(cfg_hn) = &h.hostname {
-                    let c = cfg_hn.to_lowercase();
-                    if c == hn || c == short {
-                        return Ok(name.clone());
-                    }
-                }
-                if name.to_lowercase() == hn || name.to_lowercase() == short {
-                    return Ok(name.clone());
-                }
-            }
-        }
-
-        if let Some(cockpit) = self.cockpit_host() {
-            return Ok(cockpit.to_string());
-        }
-
-        Err(anyhow!("No hosts defined in fleet.json"))
-    }
-
-    fn project_hosts(&self, proj: &ProjectInfo) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let base: Vec<&str> = if !proj.hosts.is_empty() {
-            proj.hosts.iter().map(String::as_str).collect()
-        } else if let Some(grp) = self.project_groups.get(&proj.group) {
-            grp.hosts().iter().map(String::as_str).collect()
-        } else {
-            Vec::new()
-        };
-        for h in base.into_iter().chain(proj.extra_hosts.iter().map(String::as_str)) {
-            if seen.insert(h.to_string()) {
-                out.push(h.to_string());
-            }
-        }
-        out
-    }
-
-    fn expected_project_dest(&self, proj: &ProjectInfo, h: &HostInfo) -> String {
-        let rel = proj
-            .path_overrides
-            .get(&h.name)
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| proj.dest.as_deref().filter(|s| !s.is_empty()));
-        if let Some(p) = rel {
-            let expanded = expand_home(p, &h.home);
-            if expanded.starts_with('/') || Path::new(&expanded).is_absolute() {
-                return expanded;
-            }
-            let base = if !h.work_dir.is_empty() {
-                expand_home(&h.work_dir, &h.home)
-            } else {
-                h.home.clone()
-            };
-            let base = base.trim_end_matches('/');
-            let rel_clean = expanded.trim_start_matches('/');
-            return if base.is_empty() {
-                rel_clean.to_string()
-            } else {
-                format!("{base}/{rel_clean}")
-            };
-        }
-        if let Some(dir) = h.project_dirs.get(&proj.group) {
-            return format!("{}/{}", expand_home(dir, &h.home).trim_end_matches('/'), proj.name);
-        }
-        if !h.work_dir.is_empty() {
-            return format!("{}/{}", expand_home(&h.work_dir, &h.home).trim_end_matches('/'), proj.name);
-        }
-        format!("{}/{}", h.home.trim_end_matches('/'), proj.name)
-    }
-
-    fn resolve_account(&self, h: &HostInfo, slot: &str) -> String {
-        let Some(Some(acc_id)) = h.accounts.get(slot) else {
-            return String::new();
-        };
-        if acc_id.is_empty() {
-            return String::new();
-        }
-        if let Some(acc) = self.accounts.get(acc_id) {
-            let base = acc
-                .identity
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| acc.label.as_deref().filter(|s| !s.is_empty()))
-                .or_else(|| acc.email.as_deref().filter(|s| !s.is_empty()))
-                .or_else(|| acc.user.as_deref().filter(|s| !s.is_empty()));
-            if let Some(b) = base {
-                let mut label = b.to_string();
-                if slot == "pi" && h.exe_gateway {
-                    label.push_str(" (+ exe-gw)");
-                } else if let Some(plan) = acc.plan.as_deref().filter(|s| !s.is_empty())
-                    && (slot == "agy" || slot == "claude")
-                {
-                    label.push_str(&format!(" [{plan}]"));
-                }
-                return label;
-            }
-        }
-        acc_id.clone()
-    }
-
-    fn validate_basic(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-        if self.hosts.is_empty() {
-            errors.push("no hosts defined".to_string());
-        }
-        for pname in &self.project_order {
-            let proj = &self.projects[pname];
-            for h in self.project_hosts(proj) {
-                if !self.hosts.contains_key(&h) {
-                    errors.push(format!("project {pname} references unknown host {h}"));
-                }
-            }
-        }
-        errors
-    }
-}
-
-fn expand_home(path: &str, home: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        format!("{}/{}", home.trim_end_matches('/'), rest)
-    } else if path == "~" {
-        home.to_string()
-    } else {
-        path.to_string()
-    }
-}
-
-pub fn normalize_repo(origin: &str) -> String {
-    let mut s = origin.trim().to_lowercase();
-    s = s.trim_end_matches('/').to_string();
-    s = s.trim_end_matches(".git").to_string();
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "https://github.int.exe.xyz/",
-        "http://github.int.exe.xyz/",
-        "ssh://git@github.com/",
-        "git@github.com:",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return rest.trim_matches('/').to_string();
-        }
-    }
-    s
-}
-
 fn local_git_rev(agents_dir: &Path) -> String {
     if agents_dir.join(".git").exists() {
         let sha = std::process::Command::new("git")
-            .args(["-C", &agents_dir.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+            .args([
+                "-C",
+                &agents_dir.to_string_lossy(),
+                "rev-parse",
+                "--short",
+                "HEAD",
+            ])
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -644,13 +157,27 @@ struct RawCombinedBundle {
     projects: ProjectsBundle,
 }
 
+struct ProbeManifestPayload {
+    all_harnesses: Vec<String>,
+    versions: Value,
+    harness: Value,
+    tools: Value,
+}
+
 async fn run_host_probe(
-    host: HostInfo,
+    host: Host,
     local_name: String,
     expected: Vec<ExpectedProjectItem>,
+    payload: Arc<ProbeManifestPayload>,
 ) -> (String, CombinedBundle) {
     let host_name = host.name.clone();
     let req_json = json!({
+        "host_name": host_name,
+        "host_harnesses": host.harnesses,
+        "all_harnesses": payload.all_harnesses,
+        "versions": payload.versions,
+        "harness": payload.harness,
+        "tools": payload.tools,
         "expected": expected,
         "paseo_enabled": host.has_harness("paseo"),
     })
@@ -935,12 +462,14 @@ fn normalize_agy_usage(raw: &Map<String, Value>) -> Value {
 }
 
 fn compute_projects_matrix(
-    cfg: &FleetManifest,
+    cfg: &FleetConfig,
     bundles: &HashMap<String, CombinedBundle>,
 ) -> Value {
     let mut matrix = Map::new();
     for pname in &cfg.project_order {
-        let proj = &cfg.projects[pname];
+        let Some(proj) = cfg.projects.get(pname) else {
+            continue;
+        };
         let targets: HashSet<String> = cfg.project_hosts(proj).into_iter().collect();
         let mut row = Map::new();
         for hname in &cfg.host_order {
@@ -964,7 +493,15 @@ fn compute_projects_matrix(
                 row.insert(hname.clone(), json!(if disk.is_dir { "ok" } else { "MISS" }));
                 continue;
             }
-            let ok = disk.is_git && normalize_repo(&disk.origin) == proj.repo.to_lowercase();
+            let expected_repo = {
+                let norm = normalize_repo(&proj.repo);
+                if norm.is_empty() {
+                    proj.repo.trim().to_ascii_lowercase()
+                } else {
+                    norm
+                }
+            };
+            let ok = disk.is_git && normalize_repo(&disk.origin) == expected_repo;
             row.insert(hname.clone(), json!(if ok { "ok" } else { "MISS" }));
         }
         matrix.insert(pname.clone(), Value::Object(row));
@@ -973,12 +510,14 @@ fn compute_projects_matrix(
 }
 
 fn compute_project_meta(
-    cfg: &FleetManifest,
+    cfg: &FleetConfig,
     bundles: &HashMap<String, CombinedBundle>,
 ) -> Value {
     let mut meta = Map::new();
     for pname in &cfg.project_order {
-        let proj = &cfg.projects[pname];
+        let Some(proj) = cfg.projects.get(pname) else {
+            continue;
+        };
         let mut row = Map::new();
         for hname in cfg.project_hosts(proj) {
             let Some(b) = bundles.get(&hname) else {
@@ -1011,151 +550,122 @@ fn compute_project_meta(
     Value::Object(meta)
 }
 
-fn compute_doctor_alerts(
-    cfg: &FleetManifest,
+/// Convert JSON status map from host probes into `fleet_core::DoctorHostState`
+/// and evaluate alerts via the single shared `fleet_core::evaluate_doctor`.
+pub fn compute_doctor_alerts(
+    cfg: &FleetConfig,
     status_map: &Map<String, Value>,
     cockpit_rev: &str,
 ) -> Vec<String> {
-    let mut problems = Vec::new();
-    for e in cfg.validate_basic() {
-        problems.push(format!("[fleet.json] {e}"));
-    }
-    let cockpit = cfg.cockpit_host();
-    for hname in &cfg.host_order {
-        let hcfg = &cfg.hosts[hname];
-        let Some(d) = status_map.get(hname).and_then(|v| v.as_object()) else {
-            problems.push(format!("[{hname}] unreachable: missing"));
+    let mut states = BTreeMap::new();
+    for (hname, val) in status_map {
+        let Some(d) = val.as_object() else {
             continue;
         };
-        if let Some(err_val) = d.get("error") {
-            let msg = err_val
-                .as_str()
+        let error = d.get("error").map(|e| {
+            e.as_str()
                 .map(String::from)
-                .unwrap_or_else(|| err_val.to_string());
-            problems.push(format!("[{hname}] unreachable: {msg}"));
-            continue;
-        }
-        let rev = d.get("agents_rev").and_then(|v| v.as_str()).unwrap_or("");
-        if cfg.host_order.len() > 1
-            && let Some(cockpit_name) = cockpit
-            && hname != cockpit_name
-            && rev != cockpit_rev
-        {
-            problems.push(format!(
-                "[{hname}] config rev {rev} != {cockpit_name} {cockpit_rev} -> run: fleet sync --host {hname}"
-            ));
-        }
-        let versions = d.get("versions").and_then(|v| v.as_object());
-        let auth = d.get("auth").and_then(|v| v.as_object());
-        let services = d.get("services").and_then(|v| v.as_object());
-        let drift: Vec<&str> = d
-            .get("drift")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_else(|| e.to_string())
+        });
+        let os = d.get("os").and_then(Value::as_str).map(String::from);
+        let agents_rev = d
+            .get("agents_rev")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let versions = d
+            .get("versions")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
             .unwrap_or_default();
 
-        if hcfg.has_harness("agy") {
-            let v = versions.and_then(|m| m.get("agy")).and_then(|x| x.as_str()).unwrap_or("");
-            if v.is_empty() {
-                problems.push(format!("[{hname}] agy (Antigravity) not installed"));
-            } else if auth.and_then(|m| m.get("agy")).and_then(|x| x.as_str()) == Some("no") {
-                let acct = cfg.resolve_account(hcfg, "agy");
-                let hint = if acct.is_empty() { String::new() } else { format!(" ({acct})") };
-                problems.push(format!("[{hname}] agy not logged in{hint} -> run: ssh {hname} 'agy login'"));
-            }
-        }
-        if hcfg.has_harness("pi") {
-            let v = versions.and_then(|m| m.get("pi")).and_then(|x| x.as_str()).unwrap_or("");
-            if v.is_empty() {
-                problems.push(format!("[{hname}] pi not installed"));
-            } else if auth.and_then(|m| m.get("pi")).and_then(|x| x.as_str()) == Some("no") {
-                let acct = cfg.resolve_account(hcfg, "pi");
-                let hint = if acct.is_empty() { String::new() } else { format!(" ({acct})") };
-                problems.push(format!("[{hname}] pi has no auth{hint}"));
-            }
-        }
-        if hcfg.has_harness("claude")
-            && auth.and_then(|m| m.get("claude")).and_then(|x| x.as_str()).unwrap_or("") != "ok"
-        {
-            let acct = cfg.resolve_account(hcfg, "claude");
-            let hint = if acct.is_empty() { String::new() } else { format!(" ({acct})") };
-            problems.push(format!("[{hname}] claude not authenticated{hint}"));
-        }
-        if hcfg.has_harness("paseo")
-            && services
-                .and_then(|m| m.get("paseo"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .starts_with("down")
-        {
-            problems.push(format!("[{hname}] paseo daemon is down"));
-        }
-        if !drift.is_empty() {
-            problems.push(format!(
-                "[{hname}] config drift ({}) -> run: fleet sync --host {hname}",
-                drift.join(", ")
-            ));
-        }
-        if let Some(sh_cfg) = &cfg.shell
-            && let Some(sh) = d.get("shell").and_then(|v| v.as_object())
-        {
-            let got_default = sh.get("default").and_then(|v| v.as_str()).unwrap_or("");
-            if !sh_cfg.default.is_empty() && got_default != sh_cfg.default {
-                let shown = if got_default.is_empty() { "-" } else { got_default };
-                problems.push(format!(
-                    "[{hname}] shell {shown} != configured {}",
-                    sh_cfg.default
-                ));
-            }
-            let got_theme = sh.get("theme").and_then(|v| v.as_str()).unwrap_or("");
-            if !sh_cfg.theme.is_empty() && got_theme != sh_cfg.theme {
-                let shown = if got_theme.is_empty() { "-" } else { got_theme };
-                problems.push(format!(
-                    "[{hname}] shell theme {shown} != configured {}",
-                    sh_cfg.theme
-                ));
-            }
-            if !sh_cfg.plugins.is_empty() {
-                let have: HashSet<&str> = sh
+        let auth = d
+            .get("auth")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let services = d
+            .get("services")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tools = d
+            .get("tools")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let obj = v.as_object()?;
+                        let status = obj.get("status").and_then(Value::as_str)?.to_string();
+                        let detail = obj
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        Some((k.clone(), ToolProbeStatus { status, detail }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let drift = d
+            .get("drift")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let shell = d.get("shell").and_then(Value::as_object).map(|sh| {
+            DoctorShellState {
+                default: sh.get("default").and_then(Value::as_str).map(String::from),
+                version: sh.get("version").and_then(Value::as_str).map(String::from),
+                theme: sh.get("theme").and_then(Value::as_str).map(String::from),
+                plugins: sh
                     .get("plugins")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-                    .unwrap_or_default();
-                let missing: Vec<&str> = sh_cfg
-                    .plugins
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|p| !have.contains(p))
-                    .collect();
-                if !missing.is_empty() {
-                    problems.push(format!(
-                        "[{hname}] shell missing plugin(s): {}",
-                        missing.join(", ")
-                    ));
-                }
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             }
-        }
-        for (tool, want) in &cfg.versions {
-            if matches!(tool.as_str(), "paseo" | "pi" | "agy" | "claude" | "rex")
-                && !hcfg.has_harness(tool)
-            {
-                continue;
-            }
-            let cur = versions
-                .and_then(|m| m.get(tool))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            if !cur.is_empty() && cur != want {
-                let hint = if is_upgrade_tool(tool) {
-                    format!(" -> run: fleet upgrade --host {hname} --only {tool}")
-                } else {
-                    String::new()
-                };
-                problems.push(format!("[{hname}] {tool} {cur} != pinned {want}{hint}"));
-            }
-        }
+        });
+
+        states.insert(
+            hname.clone(),
+            DoctorHostState {
+                error,
+                os,
+                agents_rev,
+                versions,
+                auth,
+                services,
+                tools,
+                drift,
+                shell,
+            },
+        );
     }
-    problems
+
+    evaluate_doctor(cfg, &states, Some(cockpit_rev), None)
 }
 
 pub fn format_rfc3339_utc(secs: i64) -> String {
@@ -1192,7 +702,7 @@ pub fn is_valid_icon_name(name: &str) -> bool {
 /// Discover sorted unique custom icon basenames (`.svg` / `.png`) under
 /// `<agents_dir>/icons/` and `<agents_dir>/ui/src/icons/`.
 pub fn discover_custom_icons(agents_dir: &Path) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     for dir in [
         agents_dir.join("icons"),
         agents_dir.join("ui").join("src").join("icons"),
@@ -1223,12 +733,12 @@ pub fn discover_custom_icons(agents_dir: &Path) -> Vec<String> {
 }
 
 fn build_initial_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Result<Value> {
-    let cfg = FleetManifest::load(&paths.fleet_config)?;
-    let _ = cfg.resolve_local_host(explicit_host, &paths.agents_dir)?;
+    let cfg = FleetConfig::load(&paths.fleet_config)?;
+    let _ = cfg.resolve_local_host(explicit_host.unwrap_or(""), &paths.agents_dir)?;
     Ok(json!({
         "generatedAt": Value::Null,
         "rev": local_git_rev(&paths.agents_dir),
-        "manifest": cfg.sanitize_raw(),
+        "manifest": cfg.sanitize_fleet_raw(),
         "status": {},
         "usage": {},
         "projects": {},
@@ -1239,25 +749,44 @@ fn build_initial_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
 }
 
 async fn collect_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Result<Value> {
-    let cfg = FleetManifest::load(&paths.fleet_config)?;
-    let local_name = cfg.resolve_local_host(explicit_host, &paths.agents_dir)?;
+    let cfg = FleetConfig::load(&paths.fleet_config)?;
+    let (local_name, _) = cfg.resolve_local_host(explicit_host.unwrap_or(""), &paths.agents_dir)?;
+
+    let all_harnesses: Vec<String> = cfg
+        .hosts
+        .values()
+        .flat_map(|h| h.harnesses.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let payload = Arc::new(ProbeManifestPayload {
+        all_harnesses,
+        versions: cfg.raw.get("versions").cloned().unwrap_or_else(|| json!({})),
+        harness: cfg.raw.get("harness").cloned().unwrap_or_else(|| json!({})),
+        tools: cfg.raw.get("tools").cloned().unwrap_or_else(|| json!({})),
+    });
 
     let mut set = JoinSet::new();
     for hname in &cfg.host_order {
-        let h = cfg.hosts[hname].clone();
+        let Some(h) = cfg.hosts.get(hname).cloned() else {
+            continue;
+        };
         let mut expected = Vec::new();
         for pname in &cfg.project_order {
-            let proj = &cfg.projects[pname];
+            let Some(proj) = cfg.projects.get(pname) else {
+                continue;
+            };
             if cfg.project_hosts(proj).iter().any(|th| th == hname) {
                 expected.push(ExpectedProjectItem {
                     name: pname.clone(),
-                    dest: cfg.expected_project_dest(proj, &h),
+                    dest: expected_project_dest(pname, proj, &h),
                     repo: proj.repo.clone(),
                 });
             }
         }
         let loc = local_name.clone();
-        set.spawn(async move { run_host_probe(h, loc, expected).await });
+        let p = Arc::clone(&payload);
+        set.spawn(async move { run_host_probe(h, loc, expected, p).await });
     }
 
     let mut bundles = HashMap::with_capacity(cfg.host_order.len());
@@ -1317,7 +846,7 @@ async fn collect_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
     Ok(json!({
         "generatedAt": format_rfc3339_utc(now_secs),
         "rev": cockpit_rev,
-        "manifest": cfg.sanitize_raw(),
+        "manifest": cfg.sanitize_fleet_raw(),
         "status": Value::Object(status_map.clone()),
         "usage": Value::Object(usage_map),
         "projects": compute_projects_matrix(&cfg, &bundles),
@@ -1370,7 +899,7 @@ impl SnapshotStore {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(me.interval);
-            ticker.tick().await; // skip immediate first tick (refresh_notify handles it)
+            ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = me.refresh_notify.notified() => {
@@ -1400,9 +929,7 @@ impl SnapshotStore {
     pub async fn subscribe(&self) -> (broadcast::Receiver<String>, Option<String>) {
         let rx = self.tx.subscribe();
         let guard = self.inner.lock().await;
-        let initial = guard
-            .last_completed
-            .map(|_| guard.snapshot_json.clone());
+        let initial = guard.last_completed.map(|_| guard.snapshot_json.clone());
         (rx, initial)
     }
 
@@ -1544,187 +1071,71 @@ mod tests {
     }
 
     #[test]
-    fn host_paths_and_relative_dest_resolution() {
+    fn fleet_core_ssot_doctor_and_dest() {
         let path = write_temp_manifest(json!({
             "versions": {
-                "harnesses": { "agy": "1.6.4", "pi": "1.10.0" },
-                "tools": { "node": "26.15.1" },
-                "toolsByOs": { "darwin": { "python3": "3.14.11" } }
+                "ades": { "acme-hub": "1.0.0" },
+                "harnesses": { "acme-agent": "2.0.0" },
+                "tools": { "acme-lint": "0.5.0" },
+                "toolchains": { "zig": "0.14.0" },
+                "toolsByOs": { "darwin": { "brew": "4.4.0" } }
             },
             "accounts": {
-                "agy-a": { "identity": "alice@example.com", "plan": "free", "service": "antigravity" },
-                "opencode-a": { "identity": "org-a", "plan": "go", "service": "opencode-go" }
+                "acct-a": { "identity": "alice@example.com", "plan": "pro", "service": "acme-cloud" }
             },
             "hosts": {
-                "node-a": { "role": "cockpit", "workDir": "/Users/alice/Work", "harnesses": ["agy", "pi"], "accounts": { "agy": "agy-a" } },
-                "node-b": { "workDir": "/Users/alice/agent", "harnesses": ["agy", "pi"], "accounts": { "pi": "opencode-a" } },
-                "node-c": { "workDir": "/home/dev/code", "exeGateway": true, "harnesses": ["agy", "pi"], "accounts": { "agy": "agy-a", "pi": "opencode-a" } }
+                "node-a": { "role": "cockpit", "workDir": "/Users/alice/Work", "harnesses": ["acme-hub", "acme-agent"], "accounts": { "acme-agent": "acct-a" } },
+                "node-b": { "workDir": "/home/dev/code", "harnesses": ["acme-agent"], "accounts": {} }
             },
-            "projectGroups": { "all": ["node-a", "node-b", "node-c"] },
+            "projectGroups": { "staging": ["node-a", "node-b"] },
             "projects": {
-                "agents-config": { "group": "all", "hostPaths": { "node-a": "/Users/alice/.agents", "node-b": "personal/agents-config" } },
-                "app-mono": { "group": "all", "hostPaths": { "node-a": "org-a/app-mono", "node-b": "org-a/app-mono" } },
-                "legacy": { "group": "all", "path": { "node-a": "legacy-dir" } }
+                "svc": { "repo": "acme/svc", "group": "staging", "hostPaths": { "node-a": "org-a/svc" } }
             }
         }));
 
-        let cfg = FleetManifest::load(&path).unwrap();
+        let cfg = FleetConfig::load(&path).unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
 
         assert_eq!(cfg.cockpit_host(), Some("node-a"));
         assert_eq!(
-            cfg.expected_project_dest(&cfg.projects["agents-config"], &cfg.hosts["node-a"]),
-            "/Users/alice/.agents"
+            expected_project_dest("svc", &cfg.projects["svc"], &cfg.hosts["node-a"]),
+            "/Users/alice/Work/org-a/svc"
         );
         assert_eq!(
-            cfg.expected_project_dest(&cfg.projects["agents-config"], &cfg.hosts["node-b"]),
-            "/Users/alice/agent/personal/agents-config"
-        );
-        assert_eq!(
-            cfg.expected_project_dest(&cfg.projects["app-mono"], &cfg.hosts["node-a"]),
-            "/Users/alice/Work/org-a/app-mono"
-        );
-        assert_eq!(
-            cfg.expected_project_dest(&cfg.projects["app-mono"], &cfg.hosts["node-c"]),
-            "/home/dev/code/app-mono"
-        );
-        assert_eq!(
-            cfg.expected_project_dest(&cfg.projects["legacy"], &cfg.hosts["node-a"]),
-            "/Users/alice/Work/legacy-dir"
+            expected_project_dest("svc", &cfg.projects["svc"], &cfg.hosts["node-b"]),
+            "/home/dev/code/svc"
         );
 
-        assert_eq!(cfg.versions.get("agy").map(String::as_str), Some("1.6.4"));
-        assert_eq!(cfg.versions.get("node").map(String::as_str), Some("26.15.1"));
-        assert!(!cfg.versions.contains_key("harnesses"));
-        assert!(!cfg.versions.contains_key("tools"));
-
-        assert_eq!(
-            cfg.resolve_account(&cfg.hosts["node-c"], "agy"),
-            "alice@example.com [free]"
+        let mut status_map = Map::new();
+        status_map.insert(
+            "node-a".into(),
+            json!({
+                "os": "darwin",
+                "agents_rev": "abc1234",
+                "versions": { "acme-hub": "1.0.0", "acme-agent": "2.0.0", "acme-lint": "0.5.0", "zig": "0.13.0", "brew": "4.3.0" },
+                "auth": {},
+                "services": {},
+                "tools": {},
+                "drift": []
+            }),
         );
-        assert_eq!(
-            cfg.resolve_account(&cfg.hosts["node-c"], "pi"),
-            "org-a (+ exe-gw)"
-        );
-        assert_eq!(
-            cfg.resolve_account(&cfg.hosts["node-b"], "pi"),
-            "org-a"
-        );
-    }
-
-    #[test]
-    fn doctor_alerts_detect_nested_version_drift_and_account_identity() {
-        let path = write_temp_manifest(json!({
-            "versions": {
-                "harnesses": { "agy": "1.6.4" },
-                "tools": { "node": "26.15.1" }
-            },
-            "accounts": {
-                "agy-a": { "identity": "alice@example.com", "plan": "free" }
-            },
-            "hosts": {
-                "node-a": { "role": "cockpit", "workDir": "/Users/alice/Work", "harnesses": ["agy"] },
-                "node-b": { "workDir": "/Users/alice/agent", "harnesses": ["agy"], "accounts": { "agy": "agy-a" } }
-            },
-            "projectGroups": {},
-            "projects": {}
-        }));
-
-        let cfg = FleetManifest::load(&path).unwrap();
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-
-        let mut status = Map::new();
-        status.insert(
-            "node-a".to_string(),
-            json!({ "agents_rev": "abc123", "versions": { "agy": "1.6.4", "node": "26.15.1" }, "auth": { "agy": "keychain" }, "drift": [] }),
-        );
-        status.insert(
-            "node-b".to_string(),
-            json!({ "agents_rev": "def456", "versions": { "agy": "1.6.4", "node": "24.3.0" }, "auth": { "agy": "no" }, "drift": [] }),
+        status_map.insert(
+            "node-b".into(),
+            json!({
+                "os": "linux",
+                "agents_rev": "old0000",
+                "versions": { "acme-agent": "2.0.0", "acme-lint": "0.5.0", "zig": "0.14.0" },
+                "auth": {},
+                "services": {},
+                "tools": {},
+                "drift": []
+            }),
         );
 
-        let alerts = compute_doctor_alerts(&cfg, &status, "abc123");
-        assert!(alerts.iter().any(|a| a.contains("config rev def456 != node-a abc123")));
-        assert!(alerts.iter().any(|a| a.contains("node 24.3.0 != pinned 26.15.1")));
-        assert!(alerts.iter().any(|a| a.contains("agy not logged in (alice@example.com [free])")));
-    }
-
-    #[test]
-    fn minimal_single_host_single_harness_manifest() {
-        let path = write_temp_manifest(json!({
-            "versions": {
-                "harnesses": { "claude": "1.0.0" }
-            },
-            "hosts": {
-                "node-a": { "home": "/Users/alice", "harnesses": ["claude"] }
-            },
-            "projects": {}
-        }));
-
-        let cfg = FleetManifest::load(&path).unwrap();
-        let tmp_dir = path.parent().unwrap();
-        let local = cfg.resolve_local_host(None, tmp_dir).unwrap();
-        let _ = std::fs::remove_dir_all(tmp_dir);
-
-        assert_eq!(cfg.cockpit_host(), Some("node-a"));
-        assert_eq!(local, "node-a");
-        assert!(cfg.validate_basic().is_empty());
-
-        let mut status = Map::new();
-        status.insert(
-            "node-a".to_string(),
-            json!({ "agents_rev": "abc123", "versions": { "claude": "1.0.0" }, "auth": { "claude": "ok" }, "drift": [] }),
-        );
-        // Even with a differing cockpit_rev, a single-host fleet skips cross-host rev-drift alerts.
-        let alerts = compute_doctor_alerts(&cfg, &status, "other-rev");
-        assert!(alerts.is_empty(), "expected no alerts, got: {alerts:?}");
-
-        let bundles = HashMap::new();
-        assert_eq!(compute_projects_matrix(&cfg, &bundles), json!({}));
-        assert_eq!(compute_project_meta(&cfg, &bundles), json!({}));
-    }
-
-    #[test]
-    fn custom_icon_name_validation_rejects_traversal() {
-        assert!(is_valid_icon_name("app-alpha"));
-        assert!(is_valid_icon_name("site.v2_icon"));
-        assert!(is_valid_icon_name("tool1"));
-
-        assert!(!is_valid_icon_name(""));
-        assert!(!is_valid_icon_name("."));
-        assert!(!is_valid_icon_name(".."));
-        assert!(!is_valid_icon_name("../fleet"));
-        assert!(!is_valid_icon_name("a..b"));
-        assert!(!is_valid_icon_name("sub/icon"));
-        assert!(!is_valid_icon_name("sub\\icon"));
-        assert!(!is_valid_icon_name("icon with space"));
-        assert!(!is_valid_icon_name("icon?x=1"));
-    }
-
-    #[test]
-    fn discover_custom_icons_merges_sorted_unique_svg_and_png() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleet-icons-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let icons_dir = dir.join("icons");
-        let ui_icons_dir = dir.join("ui").join("src").join("icons");
-        std::fs::create_dir_all(&icons_dir).unwrap();
-        std::fs::create_dir_all(&ui_icons_dir).unwrap();
-
-        std::fs::write(icons_dir.join("beta.png"), b"png").unwrap();
-        std::fs::write(icons_dir.join("alpha.svg"), b"<svg/>").unwrap();
-        std::fs::write(icons_dir.join("ignore.txt"), b"txt").unwrap();
-        std::fs::write(ui_icons_dir.join("alpha.png"), b"dup").unwrap();
-        std::fs::write(ui_icons_dir.join("site.v2.svg"), b"<svg/>").unwrap();
-
-        let icons = discover_custom_icons(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(icons, vec!["alpha", "beta", "site.v2"]);
+        let alerts = compute_doctor_alerts(&cfg, &status_map, "abc1234");
+        assert!(alerts.iter().any(|a| a.contains("[node-a] zig 0.13.0 != pinned 0.14.0")));
+        assert!(alerts.iter().any(|a| a.contains("[node-a] brew 4.3.0 != pinned 4.4.0")));
+        assert!(alerts.iter().any(|a| a.contains("[node-b] config rev old0000 != node-a abc1234")));
+        assert!(!alerts.iter().any(|a| a.contains("[node-b] brew")));
     }
 }

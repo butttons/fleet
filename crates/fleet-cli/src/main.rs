@@ -13,7 +13,8 @@ use fleet_cli::service::{install_service, service_status, uninstall_service};
 use fleet_cli::sync_cmd::run_sync;
 use fleet_cli::upgrade::run_upgrade;
 use fleet_core::{
-    FleetConfig, ObservedHost, Paths, SecretsConfig, expected_project_dest, normalize_repo,
+    DoctorHostState, FleetConfig, ObservedHost, Paths, SecretsConfig, evaluate_doctor,
+    expected_project_dest, normalize_repo,
 };
 use fleet_mesh::{FleetDocMeta, MeshNode};
 use fleet_reconcile::{PullOutcome, ShimStatus, install_git_shim, pull_repo_ff_only};
@@ -522,19 +523,41 @@ async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Resul
     let order = ordered_observed_keys(&observed, cfg.as_ref());
     let now = now_ms();
 
-    let headers = [
-        "HOST", "REV", "PASEO", "PI", "AGY", "CLAUDE", "MOTE", "DEADBOLT", "DRIFT", "AGE",
-    ];
+    // Build version columns dynamically from cfg.versions.ades + cfg.versions.harnesses.
+    let mut version_cols: Vec<String> = Vec::new();
+    if let Some(ref c) = cfg {
+        for k in c.versions.ades.keys() {
+            if !version_cols.contains(k) {
+                version_cols.push(k.clone());
+            }
+        }
+        for k in c.versions.harnesses.keys() {
+            if !version_cols.contains(k) {
+                version_cols.push(k.clone());
+            }
+        }
+    }
+    if version_cols.is_empty() {
+        let mut seen = std::collections::BTreeSet::new();
+        for obs in observed.values() {
+            for k in obs.versions.keys() {
+                seen.insert(k.clone());
+            }
+        }
+        version_cols.extend(seen);
+    }
+
+    let mut headers_owned: Vec<String> = vec!["HOST".to_string(), "REV".to_string()];
+    for col in &version_cols {
+        headers_owned.push(col.to_ascii_uppercase());
+    }
+    headers_owned.extend(["DEADBOLT".to_string(), "DRIFT".to_string(), "AGE".to_string()]);
+    let headers: Vec<&str> = headers_owned.iter().map(String::as_str).collect();
+
     let mut rows = Vec::with_capacity(order.len());
     for host in order {
         let Some(obs) = observed.get(&host) else {
             continue;
-        };
-        let get_v = |k: &str| -> String {
-            obs.versions
-                .get(k)
-                .cloned()
-                .unwrap_or_else(|| "-".to_string())
         };
         let deadbolt = obs
             .services
@@ -549,18 +572,21 @@ async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Resul
         };
         let age = format_age(obs.updated_at_ms, now, from_daemon);
 
-        rows.push(vec![
-            host,
-            obs.agents_rev.clone(),
-            get_v("paseo"),
-            get_v("pi"),
-            get_v("agy"),
-            get_v("claude"),
-            get_v("mote"),
-            deadbolt,
-            drift,
-            age,
-        ]);
+        let mut row = Vec::with_capacity(headers.len());
+        row.push(host);
+        row.push(obs.agents_rev.clone());
+        for col in &version_cols {
+            row.push(
+                obs.versions
+                    .get(col)
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_string()),
+            );
+        }
+        row.push(deadbolt);
+        row.push(drift);
+        row.push(age);
+        rows.push(row);
     }
 
     print_table(&headers, &rows);
@@ -570,7 +596,6 @@ async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Resul
 async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
     let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
         .with_context(|| format!("load {}/fleet.json", agents_dir.display()))?;
-    let pinned = cfg.pinned_versions();
     let (observed, from_daemon) = fetch_observed_or_local(&data_dir, &agents_dir).await?;
     let order = ordered_observed_keys(&observed, Some(&cfg));
 
@@ -578,62 +603,36 @@ async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
         eprintln!("note: fleet daemon not running; checking local host only");
     }
 
-    let mut total_issues = 0usize;
-    for host_name in order {
-        let Some(obs) = observed.get(&host_name) else {
-            continue;
-        };
-        let mut issues = Vec::new();
+    let states: BTreeMap<String, DoctorHostState> = observed
+        .iter()
+        .map(|(k, v)| (k.clone(), DoctorHostState::from(v)))
+        .collect();
 
-        for d in &obs.drift {
-            issues.push(format!("drift: {d}"));
-        }
+    let cockpit_rev = cfg
+        .cockpit_host()
+        .and_then(|h| observed.get(h))
+        .map(|o| o.agents_rev.clone())
+        .filter(|s| !s.is_empty());
 
-        if let Some(host_cfg) = cfg.hosts.get(&host_name) {
-            for (harness, want) in &cfg.versions.harnesses {
-                if !host_cfg.has_harness(harness) {
-                    continue;
-                }
-                match obs.versions.get(harness) {
-                    Some(got) if got == want => {}
-                    Some(got) => issues.push(format!("{harness}: got {got}, want {want}")),
-                    None => issues.push(format!("{harness}: missing (want {want})")),
-                }
-            }
-            for (tool, want) in &cfg.versions.tools {
-                if let Some(got) = obs.versions.get(tool)
-                    && got != want
-                {
-                    issues.push(format!("{tool}: got {got}, want {want}"));
-                }
-            }
-            for (harness, status) in &obs.auth {
-                if host_cfg.has_harness(harness) && status == "no" {
-                    issues.push(format!("auth.{harness}: not logged in"));
-                }
-            }
-        } else {
-            for (tool, want) in &pinned {
-                if let Some(got) = obs.versions.get(tool)
-                    && got != want
-                {
-                    issues.push(format!("{tool}: got {got}, want {want}"));
-                }
-            }
-        }
+    let scope = if from_daemon {
+        None
+    } else {
+        Some(order.as_slice())
+    };
+    let alerts = evaluate_doctor(&cfg, &states, cockpit_rev.as_deref(), scope);
 
-        if issues.is_empty() {
+    if alerts.is_empty() {
+        for host_name in &order {
             println!("{host_name}: OK");
-        } else {
-            total_issues += issues.len();
-            println!("{host_name}: {} issue(s)", issues.len());
-            for issue in issues {
-                println!("  - {issue}");
-            }
         }
+        return Ok(true);
     }
 
-    Ok(total_issues == 0)
+    println!("{} issue(s) found:", alerts.len());
+    for alert in &alerts {
+        println!("  - {alert}");
+    }
+    Ok(false)
 }
 
 fn cmd_validate(agents_dir: PathBuf) -> Result<bool> {
@@ -821,15 +820,17 @@ fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>
 
 fn collect_desired_files(agents_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
-    for top in ["fleet.json", "SYSTEM.md", "secrets.json"] {
+    for top in ["fleet.json", "SYSTEM.md", "secrets.json", "mcp.json"] {
         let path = agents_dir.join(top);
         if path.is_file() {
             files.push((top.to_string(), path));
         }
     }
-    let skills_dir = agents_dir.join("skills");
-    if skills_dir.is_dir() {
-        collect_skill_files(agents_dir, &skills_dir, &mut files)?;
+    for sub in ["skills", "icons", "ui/src/icons"] {
+        let dir = agents_dir.join(sub);
+        if dir.is_dir() {
+            collect_skill_files(agents_dir, &dir, &mut files)?;
+        }
     }
     Ok(files)
 }
@@ -1049,8 +1050,9 @@ async fn main() -> ExitCode {
         Commands::Accounts { host } => FleetConfig::load(agents_dir.join("fleet.json"))
             .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
             .and_then(|cfg| run_accounts(&cfg, host.as_deref().unwrap_or("")))
-            .map(|rows| {
-                print_table(&["HOST", "ROLE", "PI", "AGY", "CLAUDE"], &rows);
+            .map(|(headers, rows)| {
+                let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+                print_table(&header_refs, &rows);
                 true
             }),
         Commands::Upgrade {

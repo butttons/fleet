@@ -256,11 +256,10 @@ pub fn pull_repo_ff_only(dest: &Path, dry_run: bool) -> PullOutcome {
     }
 }
 
-/// Content of the transparent `~/.local/bin/git` push-signal & co-author shim.
+/// Content of the transparent `~/.local/bin/git` push-signal shim.
 pub const GIT_SHIM_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Transparent git shim installed by fleet-reconcile.
-# Passes all non-push/non-commit invocations directly to the real git binary,
-# stamps harness Co-authored-by trailers on commits when configured,
+# Passes all non-push invocations directly to the real git binary,
 # and emits a detached `fleet emit-push` signal after successful pushes.
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -304,7 +303,6 @@ fi
 # Parse leading global flags (notably -C <dir>) to detect subcommand.
 _repo_dir="$PWD"
 _subcmd=""
-_subcmd_idx=-1
 _skip_signal=0
 _args=("$@")
 _i=0
@@ -331,122 +329,12 @@ while [ $_i -lt $_n ]; do
       ;;
     *)
       _subcmd="$_a"
-      _subcmd_idx=$_i
       _i=$((_i + 1))
       break
       ;;
   esac
   _i=$((_i + 1))
 done
-
-_detect_harness() {
-  if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
-    printf '%s' "AGY"
-    return
-  fi
-  if [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
-    printf '%s' "CLAUDE"
-    return
-  fi
-  if [ -n "${PI_SESSION:-}" ] || [ -n "${PI_CODING_AGENT:-}" ]; then
-    printf '%s' "PI"
-    return
-  fi
-  local _pid="$PPID"
-  local _depth=0
-  while [ -n "$_pid" ] && [ "$_pid" -gt 1 ] 2>/dev/null && [ $_depth -lt 6 ]; do
-    local _info
-    _info="$(ps -o ppid=,comm= -p "$_pid" 2>/dev/null || true)"
-    [ -z "$_info" ] && break
-    local _ppid _comm _base
-    _ppid="$(printf '%s' "$_info" | awk '{print $1}')"
-    _comm="$(printf '%s' "$_info" | awk '{$1=""; sub(/^ +/, ""); print}')"
-    _base="$(basename "$_comm" 2>/dev/null || printf '%s' "$_comm")"
-    case "$_base" in
-      agy)
-        printf '%s' "AGY"
-        return
-        ;;
-      claude)
-        printf '%s' "CLAUDE"
-        return
-        ;;
-      pi)
-        printf '%s' "PI"
-        return
-        ;;
-    esac
-    [ "$_ppid" = "$_pid" ] && break
-    _pid="$_ppid"
-    _depth=$((_depth + 1))
-  done
-}
-
-if [ "$_subcmd" = "commit" ]; then
-  if [ "${FLEET_NO_COAUTHOR:-}" != "1" ]; then
-    _skip_coauthor=0
-    _j=$_i
-    while [ $_j -lt $_n ]; do
-      _ca="${_args[$_j]}"
-      case "$_ca" in
-        --)
-          break
-          ;;
-        --help|-h|--dry-run)
-          _skip_coauthor=1
-          break
-          ;;
-        -m|--message|--trailer)
-          _j=$((_j + 1))
-          if [ $_j -lt $_n ]; then
-            if printf '%s' "${_args[$_j]}" | grep -iq 'co-authored-by:'; then
-              _skip_coauthor=1
-              break
-            fi
-          fi
-          ;;
-        --message=*|--trailer=*|-m*)
-          if printf '%s' "$_ca" | grep -iq 'co-authored-by:'; then
-            _skip_coauthor=1
-            break
-          fi
-          ;;
-      esac
-      _j=$((_j + 1))
-    done
-
-    _id_env="${HOME:-}/.config/fleet/git-identity.env"
-    if [ $_skip_coauthor -eq 0 ] && [ -f "$_id_env" ]; then
-      # shellcheck disable=SC1090
-      . "$_id_env"
-      if [ -n "${FLEET_SKIP_COAUTHOR_REPOS:-}" ]; then
-        _origin_url="$("$REAL_GIT" -C "$_repo_dir" config --get remote.origin.url 2>/dev/null || true)"
-        if [ -n "$_origin_url" ]; then
-          _norm_slug="$(printf '%s' "$_origin_url" | tr '[:upper:]' '[:lower:]' | sed -E 's#^[a-z]+://([^@/]+@)?[^/]+/##; s#^[^@]+@[^:]+:##; s#\.git/?$##; s#/*$##')"
-          for _skip_slug in $FLEET_SKIP_COAUTHOR_REPOS; do
-            if [ "$_norm_slug" = "$_skip_slug" ]; then
-              _skip_coauthor=1
-              break
-            fi
-          done
-        fi
-      fi
-      if [ $_skip_coauthor -eq 0 ]; then
-        _harness="$(_detect_harness)"
-        if [ -n "$_harness" ]; then
-          _var="FLEET_COAUTHOR_${_harness}"
-          _coauthor="${!_var:-}"
-          if [ -n "$_coauthor" ]; then
-            _pre=("${_args[@]:0:$((_subcmd_idx + 1))}")
-            _post=("${_args[@]:$((_subcmd_idx + 1))}")
-            exec "$REAL_GIT" "${_pre[@]}" --trailer "Co-authored-by: ${_coauthor}" "${_post[@]}"
-          fi
-        fi
-      fi
-    fi
-  fi
-  exec "$REAL_GIT" "$@"
-fi
 
 if [ "$_subcmd" != "push" ]; then
   exec "$REAL_GIT" "$@"
@@ -524,10 +412,6 @@ fn expand_home_path(raw: &str, home_dir: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn posix_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 fn set_global_git_config(home_dir: &Path, key: &str, value: &str) -> Result<()> {
     let git_bin = if Path::new("/usr/bin/git").is_file() {
         "/usr/bin/git"
@@ -552,16 +436,36 @@ fn set_global_git_config(home_dir: &Path, key: &str, value: &str) -> Result<()> 
     Ok(())
 }
 
-/// Reconcile declarative git identity, per-host commit signing, and the
-/// `~/.config/fleet/git-identity.env` file used by the `git` shim for
-/// automatic harness `Co-authored-by` stamping.
+/// Clean up any previously installed `git` co-author shim wrapper and
+/// `~/.config/fleet/git-identity.env` so commits never receive `Co-authored-by:` trailers.
+pub fn cleanup_git_coauthor_artifacts(home_dir: &Path) -> Result<()> {
+    let env_path = home_dir.join(".config").join("fleet").join("git-identity.env");
+    if env_path.exists() {
+        fs::remove_file(&env_path)
+            .with_context(|| format!("failed to remove {}", env_path.display()))?;
+    }
+
+    let shim_path = home_dir.join(".local").join("bin").join("git");
+    if shim_path.is_file()
+        && let Ok(content) = fs::read_to_string(&shim_path)
+        && content.contains("fleet-reconcile")
+        && (content.contains("FLEET_COAUTHOR") || content.contains("Co-authored-by"))
+    {
+        fs::remove_file(&shim_path)
+            .with_context(|| format!("failed to remove {}", shim_path.display()))?;
+    }
+
+    Ok(())
+}
+
+/// Reconcile declarative git identity (`user.name`/`user.email`) and per-host commit signing,
+/// and remove any legacy co-author shim / `git-identity.env` artifacts.
 ///
 /// Returns non-fatal warnings (e.g. missing signing key file on disk).
 pub fn reconcile_git_identity(
     host_name: &str,
     home_dir: &Path,
     git_cfg: &GitConfig,
-    skip_coauthor_repos: &[String],
 ) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
 
@@ -615,57 +519,7 @@ pub fn reconcile_git_identity(
         }
     }
 
-    let env_dir = home_dir.join(".config").join("fleet");
-    let env_path = env_dir.join("git-identity.env");
-
-    let co_author_enabled = git_cfg.co_author.as_ref().is_some_and(|c| c.enabled);
-    if co_author_enabled && let Some(co_author) = &git_cfg.co_author {
-        fs::create_dir_all(&env_dir)
-            .with_context(|| format!("failed to create {}", env_dir.display()))?;
-        let mut lines = Vec::with_capacity(co_author.harnesses.len() + 2);
-        lines.push(format!("FLEET_HOST={}", posix_single_quote(host_name)));
-        let skip_value = if co_author.skip_public {
-            skip_coauthor_repos
-                .iter()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "FLEET_SKIP_COAUTHOR_REPOS={}",
-            posix_single_quote(&skip_value)
-        ));
-        for (harness_key, hcfg) in &co_author.harnesses {
-            let env_key: String = harness_key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let value = format!("{} · {} <{}>", hcfg.label, host_name, hcfg.email);
-            lines.push(format!(
-                "FLEET_COAUTHOR_{}={}",
-                env_key,
-                posix_single_quote(&value)
-            ));
-        }
-        let mut content = lines.join("\n");
-        content.push('\n');
-        fs::write(&env_path, content)
-            .with_context(|| format!("failed to write {}", env_path.display()))?;
-        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("failed to chmod {}", env_path.display()))?;
-    } else if env_path.exists() {
-        fs::remove_file(&env_path)
-            .with_context(|| format!("failed to remove {}", env_path.display()))?;
-    }
+    cleanup_git_coauthor_artifacts(home_dir)?;
 
     Ok(warnings)
 }
