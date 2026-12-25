@@ -1179,6 +1179,49 @@ pub fn format_rfc3339_utc(secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+pub fn is_valid_icon_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Discover sorted unique custom icon basenames (`.svg` / `.png`) under
+/// `<agents_dir>/icons/` and `<agents_dir>/ui/src/icons/`.
+pub fn discover_custom_icons(agents_dir: &Path) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for dir in [
+        agents_dir.join("icons"),
+        agents_dir.join("ui").join("src").join("icons"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("svg") && !ext.eq_ignore_ascii_case("png") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_valid_icon_name(stem) {
+                names.insert(stem.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn build_initial_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Result<Value> {
     let cfg = FleetManifest::load(&paths.fleet_config)?;
     let _ = cfg.resolve_local_host(explicit_host, &paths.agents_dir)?;
@@ -1191,6 +1234,7 @@ fn build_initial_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
         "projects": {},
         "projectMeta": {},
         "doctor": [],
+        "customIcons": discover_custom_icons(&paths.agents_dir),
     }))
 }
 
@@ -1279,6 +1323,7 @@ async fn collect_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
         "projects": compute_projects_matrix(&cfg, &bundles),
         "projectMeta": compute_project_meta(&cfg, &bundles),
         "doctor": compute_doctor_alerts(&cfg, &status_map, &cockpit_rev),
+        "customIcons": discover_custom_icons(&paths.agents_dir),
     }))
 }
 
@@ -1637,5 +1682,49 @@ mod tests {
         let bundles = HashMap::new();
         assert_eq!(compute_projects_matrix(&cfg, &bundles), json!({}));
         assert_eq!(compute_project_meta(&cfg, &bundles), json!({}));
+    }
+
+    #[test]
+    fn custom_icon_name_validation_rejects_traversal() {
+        assert!(is_valid_icon_name("app-alpha"));
+        assert!(is_valid_icon_name("site.v2_icon"));
+        assert!(is_valid_icon_name("tool1"));
+
+        assert!(!is_valid_icon_name(""));
+        assert!(!is_valid_icon_name("."));
+        assert!(!is_valid_icon_name(".."));
+        assert!(!is_valid_icon_name("../fleet"));
+        assert!(!is_valid_icon_name("a..b"));
+        assert!(!is_valid_icon_name("sub/icon"));
+        assert!(!is_valid_icon_name("sub\\icon"));
+        assert!(!is_valid_icon_name("icon with space"));
+        assert!(!is_valid_icon_name("icon?x=1"));
+    }
+
+    #[test]
+    fn discover_custom_icons_merges_sorted_unique_svg_and_png() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-icons-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let icons_dir = dir.join("icons");
+        let ui_icons_dir = dir.join("ui").join("src").join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        std::fs::create_dir_all(&ui_icons_dir).unwrap();
+
+        std::fs::write(icons_dir.join("beta.png"), b"png").unwrap();
+        std::fs::write(icons_dir.join("alpha.svg"), b"<svg/>").unwrap();
+        std::fs::write(icons_dir.join("ignore.txt"), b"txt").unwrap();
+        std::fs::write(ui_icons_dir.join("alpha.png"), b"dup").unwrap();
+        std::fs::write(ui_icons_dir.join("site.v2.svg"), b"<svg/>").unwrap();
+
+        let icons = discover_custom_icons(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(icons, vec!["alpha", "beta", "site.v2"]);
     }
 }

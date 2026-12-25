@@ -155,6 +155,7 @@ export interface FleetSnapshot {
   projects: Record<string, Record<string, ProjectState>>
   projectMeta?: Record<string, Record<string, ProjectGitMeta>>
   doctor: string[]
+  customIcons?: ReadonlyArray<string>
 }
 
 const isRecord = (u: unknown): u is Record<string, unknown> => typeof u === "object" && u !== null && !Array.isArray(u)

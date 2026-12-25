@@ -132,10 +132,10 @@ pub fn render_systemd_unit(
         .map(|a| systemd_quote_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
-    let wanted_by = if is_root {
-        "multi-user.target"
+    let (home_env, user_line, wanted_by) = if is_root {
+        ("/root", "User=root\n", "multi-user.target")
     } else {
-        "default.target"
+        ("%h", "", "default.target")
     };
 
     format!(
@@ -146,15 +146,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart={exec_start}
+{user_line}ExecStart={exec_start}
 Restart=always
 RestartSec=3
+Environment="HOME={home_env}"
 Environment="PATH={path}"
 
 [Install]
 WantedBy={wanted_by}
 "#,
+        user_line = user_line,
         exec_start = exec_start,
+        home_env = home_env,
         path = LINUX_PATH,
         wanted_by = wanted_by,
     )
@@ -453,6 +456,8 @@ mod tests {
         ));
         assert!(unit.contains("Restart=always"));
         assert!(unit.contains("RestartSec=3"));
+        assert!(unit.contains(r#"Environment="HOME=%h""#));
+        assert!(!unit.contains("User=root"));
         assert!(unit.contains(r#"Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin""#));
         assert!(unit.contains("WantedBy=default.target"));
     }
@@ -467,6 +472,9 @@ mod tests {
             true,
         );
 
+        assert!(unit.contains("User=root"));
+        assert!(unit.contains(r#"Environment="HOME=/root""#));
+        assert!(unit.contains(r#"Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin""#));
         assert!(unit.contains(
             r#"ExecStart=/usr/local/bin/fleet daemon --data-dir "/var/lib/fleet data" --agents-dir /root/.agents --as node-b"#
         ));
