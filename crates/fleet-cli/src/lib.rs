@@ -1,6 +1,8 @@
 pub mod accounts;
 pub mod daemon;
+pub mod guide;
 pub mod ipc;
+pub mod output;
 pub mod projects;
 pub mod secrets;
 pub mod service;

@@ -236,7 +236,7 @@ pub fn parse_uninstall_tools(
             valid.join(", ")
         };
         bail!(
-            "At least one tool must be specified (e.g. fleet uninstall <tool> or --only <tool>). Valid: {valid_msg}"
+            "At least one tool must be specified (e.g. fleet uninstall <tool> or --only <tool>). Valid: {valid_msg}\nNext: fleet guide upgrade"
         );
     }
 
@@ -253,7 +253,7 @@ pub fn parse_uninstall_tools(
             valid.join(", ")
         };
         bail!(
-            "Unknown or non-uninstallable tool(s): {}. Valid: {valid_msg}",
+            "Unknown or non-uninstallable tool(s): {}. Valid: {valid_msg}\nNext: fleet guide upgrade",
             invalid.join(", ")
         );
     }

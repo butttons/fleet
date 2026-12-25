@@ -6,7 +6,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use fleet_cli::accounts::run_accounts;
 use fleet_cli::daemon::{now_ms, probe_observed_local, run_daemon};
+use fleet_cli::guide::render_guide;
 use fleet_cli::ipc::{self, IpcRequest, IpcResponse};
+use fleet_cli::output::{format_doctor_output, format_table, format_table_auto, stdout_is_tty};
 use fleet_cli::projects::run_projects;
 use fleet_cli::secrets;
 use fleet_cli::service::{install_service, service_status, uninstall_service};
@@ -180,6 +182,11 @@ enum Commands {
         /// Also remove managed tools.<name>.files targets on each host
         #[arg(long)]
         purge: bool,
+    },
+    /// Show an offline quick-reference cheat sheet for fleet CLI usage
+    Guide {
+        /// Topic: overview (default), sync, secrets, upgrade, doctor, mesh, list
+        topic: Option<String>,
     },
 }
 
@@ -398,35 +405,33 @@ fn format_age(updated_at_ms: i64, now: i64, from_daemon: bool) -> String {
 }
 
 fn print_table(headers: &[&str], rows: &[Vec<String>]) {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() && cell.len() > widths[i] {
-                widths[i] = cell.len();
-            }
-        }
-    }
+    print!("{}", format_table(headers, rows));
+}
 
-    let format_row = |cells: &[String]| -> String {
-        let mut line = String::new();
-        for (i, cell) in cells.iter().enumerate() {
-            if i > 0 {
-                line.push_str("  ");
-            }
-            if i + 1 == cells.len() {
-                line.push_str(cell);
-            } else {
-                line.push_str(&format!("{cell:<width$}", width = widths[i]));
-            }
-        }
-        line
-    };
+fn print_table_auto(headers: &[&str], rows: &[Vec<String>]) {
+    print!("{}", format_table_auto(headers, rows, stdout_is_tty()));
+}
 
-    let header_cells: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
-    println!("{}", format_row(&header_cells));
-    for row in rows {
-        println!("{}", format_row(row));
+fn error_hint(msg: &str) -> Option<&'static str> {
+    if msg.contains("\nNext:") || msg.contains("\nRun:") {
+        return None;
     }
+    if msg.contains("Unknown host(s):") {
+        return Some("Next: fleet accounts  (or: fleet status)");
+    }
+    if msg.contains("Unknown tool(s):") || msg.contains("non-uninstallable tool(s):") {
+        return Some("Next: fleet guide upgrade");
+    }
+    if msg.contains("unknown project") {
+        return Some("Next: fleet projects status");
+    }
+    if msg.contains("fleet.json") {
+        return Some("Run: fleet validate");
+    }
+    if msg.contains("fleet daemon is not running") || msg.contains("failed to contact fleet daemon") {
+        return Some("Run: fleet service status  (or: fleet daemon)");
+    }
+    None
 }
 
 async fn cmd_init(data_dir: PathBuf, local: bool) -> Result<()> {
@@ -608,7 +613,7 @@ async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Resul
         rows.push(row);
     }
 
-    print_table(&headers, &rows);
+    print_table_auto(&headers, &rows);
     Ok(())
 }
 
@@ -639,19 +644,8 @@ async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
         Some(order.as_slice())
     };
     let alerts = evaluate_doctor(&cfg, &states, cockpit_rev.as_deref(), scope);
-
-    if alerts.is_empty() {
-        for host_name in &order {
-            println!("{host_name}: OK");
-        }
-        return Ok(true);
-    }
-
-    println!("{} issue(s) found:", alerts.len());
-    for alert in &alerts {
-        println!("  - {alert}");
-    }
-    Ok(false)
+    print!("{}", format_doctor_output(&order, &alerts, stdout_is_tty()));
+    Ok(alerts.is_empty())
 }
 
 fn cmd_validate(agents_dir: PathBuf) -> Result<bool> {
@@ -700,6 +694,11 @@ fn cmd_validate(agents_dir: PathBuf) -> Result<bool> {
         eprintln!("Validation failed with {} error(s):", errors.len());
         for err in &errors {
             eprintln!("  - {err}");
+        }
+        if errors.iter().any(|e| e.starts_with("secrets.")) {
+            eprintln!("Next: fix secrets.json/fleet.json, then run: fleet secrets validate");
+        } else {
+            eprintln!("Next: fix fleet.json, then run: fleet validate");
         }
         Ok(false)
     }
@@ -926,6 +925,18 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    if let Commands::Guide { topic } = cli.command {
+        return match render_guide(topic.as_deref()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let agents_dir = resolve_agents_dir(cli.agents_dir);
 
     let res: Result<bool> = match cli.command {
@@ -981,7 +992,7 @@ async fn main() -> ExitCode {
                 }) {
                     Ok((headers, rows)) => {
                         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-                        print_table(&header_refs, &rows);
+                        print_table_auto(&header_refs, &rows);
                         Ok(true)
                     }
                     Err(err) => Err(err),
@@ -1071,7 +1082,7 @@ async fn main() -> ExitCode {
             .and_then(|cfg| run_accounts(&cfg, host.as_deref().unwrap_or("")))
             .map(|(headers, rows)| {
                 let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-                print_table(&header_refs, &rows);
+                print_table_auto(&header_refs, &rows);
                 true
             }),
         Commands::Upgrade {
@@ -1110,13 +1121,18 @@ async fn main() -> ExitCode {
                     purge,
                 )
             }),
+        Commands::Guide { .. } => unreachable!("handled before agents_dir resolution"),
     };
 
     match res {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            let msg = format!("{err:#}");
+            eprintln!("error: {msg}");
+            if let Some(hint) = error_hint(&msg) {
+                eprintln!("{hint}");
+            }
             ExitCode::FAILURE
         }
     }

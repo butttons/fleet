@@ -431,7 +431,7 @@ fn parse_tool_list_with_valid(only: &str, valid: &[String]) -> Result<Vec<String
     }
     if !invalid.is_empty() {
         bail!(
-            "Unknown tool(s): {}. Valid: {}",
+            "Unknown tool(s): {}. Valid: {}\nNext: fleet guide upgrade",
             invalid.join(", "),
             valid.join(", ")
         );
