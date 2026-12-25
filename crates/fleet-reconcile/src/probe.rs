@@ -1196,6 +1196,7 @@ pub fn probe_local_host(
         ("claude", &["--version"][..]),
         ("rex", &["version"][..]),
         ("tape", &["--version"][..]),
+        ("dora", &["--version"][..]),
         ("mote", &["--version"][..]),
         ("gh", &["--version"][..]),
         ("opencode", &["--version"][..]),

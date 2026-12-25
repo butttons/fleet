@@ -209,7 +209,7 @@ const ADE_ORDER = ["paseo", "rex"] as const
 const ADE_SET = new Set<string>(ADE_ORDER)
 const HARNESS_ORDER = ["pi", "agy", "claude", "opencode"] as const
 const HARNESS_SET = new Set<string>(HARNESS_ORDER)
-const TOOL_ORDER = ["hcurl", "tape", "mote", "deadbolt", "obi", "eas"] as const
+const TOOL_ORDER = ["hcurl", "tape", "dora", "mote", "deadbolt", "obi", "eas"] as const
 const TOOL_SET = new Set<string>(TOOL_ORDER)
 const adeRank = (id: string) => (ADE_ORDER.includes(id as (typeof ADE_ORDER)[number]) ? ADE_ORDER.indexOf(id as (typeof ADE_ORDER)[number]) : ADE_ORDER.length)
 const harnessRank = (id: string) => (HARNESS_ORDER.includes(id as (typeof HARNESS_ORDER)[number]) ? HARNESS_ORDER.indexOf(id as (typeof HARNESS_ORDER)[number]) : HARNESS_ORDER.length)

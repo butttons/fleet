@@ -461,6 +461,7 @@ result = {
         "claude": first_version("claude"),
         "rex": first_version("rex", ("version",)),
         "tape": first_version("tape"),
+        "dora": first_version("dora"),
         "mote": first_version("mote"),
         "gh": first_version("gh"),
         "opencode": first_version("opencode"),
