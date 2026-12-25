@@ -4,7 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#ffffff" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem("fleet-theme"); } catch (e) {}
+        if (t !== "dark" && t !== "light") {
+          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        var d = document.documentElement;
+        d.setAttribute("data-theme", t);
+        d.style.colorScheme = t;
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute("content", t === "dark" ? "#0d0f11" : "#ffffff");
+        var cs = document.querySelector('meta[name="color-scheme"]');
+        if (cs) cs.setAttribute("content", t);
+      })();
+    </script>
     <title>Fleet</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   </head>

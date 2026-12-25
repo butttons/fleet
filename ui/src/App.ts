@@ -6,12 +6,35 @@ import { ALL } from "./derive.ts"
 import { Desktop, type ProjectPopoverState } from "./Desktop.ts"
 import { FleetSnapshot } from "./domain.ts"
 import { feed, requestRefresh } from "./feed.ts"
-import { Message, Page, ProjectPRSchema, Tab } from "./message.ts"
+import { Message, Page, ProjectPRSchema, Tab, Theme } from "./message.ts"
 import { Mobile } from "./Mobile.ts"
 import { type Freshness, setCustomIcons, ViewSwitch } from "./parts.ts"
 import { Vaults } from "./Vaults.ts"
 
 const COMPACT = "(max-width: 819px)"
+const THEME_KEY = "fleet-theme"
+
+const readInitialTheme = (): Theme => {
+  const attr = document.documentElement.getAttribute("data-theme")
+  if (attr === "dark" || attr === "light") return attr
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+}
+
+const ApplyTheme = Command.make("fleet/ApplyTheme", { args: { theme: Theme } }, ({ theme }) =>
+  Effect.sync(() => {
+    const root = document.documentElement
+    root.setAttribute("data-theme", theme)
+    root.style.colorScheme = theme
+    const themeColor = document.querySelector('meta[name="theme-color"]')
+    if (themeColor) themeColor.setAttribute("content", theme === "dark" ? "#0d0f11" : "#ffffff")
+    const colorScheme = document.querySelector('meta[name="color-scheme"]')
+    if (colorScheme) colorScheme.setAttribute("content", theme)
+    try {
+      localStorage.setItem(THEME_KEY, theme)
+    } catch {
+      // ignore storage errors
+    }
+  }))
 
 const Refresh = Command.make("fleet/Refresh", {}, () =>
   Effect.map(requestRefresh, (snapshot) => Message.FinishedRefresh({ snapshot }))
@@ -55,6 +78,7 @@ export const App = Html.component({
     refreshing: Schema.Boolean,
     group: Schema.String,
     tab: Tab,
+    theme: Theme,
     compact: Schema.Boolean,
     openProject: Schema.NullOr(Schema.String),
     prLoading: Schema.Boolean,
@@ -70,6 +94,7 @@ export const App = Html.component({
     refreshing: false,
     group: ALL,
     tab: "overview" as const,
+    theme: readInitialTheme(),
     compact: window.matchMedia(COMPACT).matches,
     openProject: null,
     prLoading: false,
@@ -87,6 +112,10 @@ export const App = Html.component({
     PickedGroup: ($, { group }) => $.evolve({ group }),
     PickedPage: ($, { page }) => $.evolve({ page }).run(RememberPage.make({ page }).pipe(Command.asNoop)),
     PickedTab: ($, { tab }) => $.evolve({ tab }).run(ScrollToTop.make({}).pipe(Command.asNoop)),
+    ToggledTheme: ($) => {
+      const theme: Theme = $.model.theme === "dark" ? "light" : "dark"
+      return $.evolve({ theme }).run(ApplyTheme.make({ theme }).pipe(Command.asNoop))
+    },
     ChangedCompact: ($, { compact }) => $.evolve({ compact }),
     PickedProject: ($, { id }) => {
       const repo = $.model.snapshot?.manifest.projects[id]?.repo ?? null
@@ -131,7 +160,7 @@ export const App = Html.component({
       ? null
       : { id: model.openProject, loading: model.prLoading, error: model.prError, prs: model.prItems }
     return model.compact
-      ? Mobile(h, snapshot, tab, group, freshness, refreshing)
-      : Desktop(h, snapshot, group, freshness, refreshing, popover)
+      ? Mobile(h, snapshot, tab, group, freshness, refreshing, model.theme)
+      : Desktop(h, snapshot, group, freshness, refreshing, popover, model.theme)
   }
 })

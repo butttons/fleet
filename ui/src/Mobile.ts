@@ -38,7 +38,7 @@ import {
   visibleHosts
 } from "./derive.ts"
 import type { FleetSnapshot } from "./domain.ts"
-import { Message, type Tab } from "./message.ts"
+import { Message, type Tab, type Theme } from "./message.ts"
 import {
   alertCount,
   AppIcon,
@@ -59,18 +59,22 @@ import {
   QuotaLine,
   RowIcon,
   SectionIcon,
+  ThemeToggle,
   ViewSwitch
 } from "./parts.ts"
 
-const Header = (h: H, s: FleetSnapshot, freshness: Freshness, refreshing: boolean) => {
+const Header = (h: H, s: FleetSnapshot, freshness: Freshness, refreshing: boolean, theme: Theme) => {
   const mesh = meshSummary(s)
   return h.header.class("m-header").children(
     h.div.class("m-header-row").children(
       h.div.class("m-title").children(ViewSwitch(h, "fleet", (page) => Message.PickedPage({ page })), h.p.class("mono").children(s.rev)),
-      h.button.class("m-live", refreshing && "is-busy")
-        .attrs({ type: "button", "aria-label": `${freshnessText(freshness, s.generatedAt)}. Refresh` })
-        .on("click", Message.ClickedRefresh())
-        .children(LiveDot(h, freshness), s.generatedAt === null ? "Probing" : freshness === "stale" ? "Stale" : "Live")
+      h.div.class("m-header-actions").children(
+        h.button.class("m-live", refreshing && "is-busy")
+          .attrs({ type: "button", "aria-label": `${freshnessText(freshness, s.generatedAt)}. Refresh` })
+          .on("click", Message.ClickedRefresh())
+          .children(LiveDot(h, freshness), s.generatedAt === null ? "Probing" : freshness === "stale" ? "Stale" : "Live"),
+        ThemeToggle(h, theme)
+      )
     ),
     h.p.class("m-summary").children(
       `${mesh.text}${mesh.hasSleeping ? " · iroh mesh" : ""} · `,
@@ -484,9 +488,9 @@ const TabBar = (h: H, active: Tab) =>
     )
   )
 
-export const Mobile = (h: H, s: FleetSnapshot, tab: Tab, group: string, freshness: Freshness, refreshing: boolean) =>
+export const Mobile = (h: H, s: FleetSnapshot, tab: Tab, group: string, freshness: Freshness, refreshing: boolean, theme: Theme = "light") =>
   h.div.class("mobile").children(
-    Header(h, s, freshness, refreshing),
+    Header(h, s, freshness, refreshing, theme),
     h.main.key(tab).class("m-main").children(
       ...(tab === "overview"
         ? Overview(h, s)
