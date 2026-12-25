@@ -315,18 +315,42 @@
         }
       }
     },
+    "toolUpgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": "string", "minLength": 1 },
+        "byOs": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "latestCommand": { "type": "string", "minLength": 1 }
+      }
+    },
+    "toolUninstall": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": "string", "minLength": 1 },
+        "byOs": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "toolConfig": {
       "type": "object",
-      "required": ["hosts", "files"],
+      "required": ["hosts"],
       "additionalProperties": false,
       "properties": {
         "description": { "type": "string" },
         "hosts": { "$ref": "#/$defs/hostScope" },
         "files": {
           "type": "array",
-          "items": { "$ref": "#/$defs/toolFile" },
-          "minItems": 1
-        }
+          "items": { "$ref": "#/$defs/toolFile" }
+        },
+        "upgrade": { "$ref": "#/$defs/toolUpgrade" },
+        "uninstall": { "$ref": "#/$defs/toolUninstall" }
       }
     },
     "hostPaseo": {

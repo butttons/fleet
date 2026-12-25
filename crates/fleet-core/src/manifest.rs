@@ -356,6 +356,62 @@ pub struct ToolFile {
     pub host_overrides: BTreeMap<String, serde_json::Value>,
 }
 
+/// Optional declarative upgrade configuration for a CLI tool in `fleet.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolUpgrade {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(
+        rename = "byOs",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub by_os: BTreeMap<String, String>,
+    #[serde(
+        rename = "latestCommand",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub latest_command: Option<String>,
+}
+
+impl ToolUpgrade {
+    /// Returns true if at least one upgrade command template is configured.
+    pub fn has_command(&self) -> bool {
+        self.command
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .latest_command
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.by_os.values().any(|s| !s.trim().is_empty())
+    }
+}
+
+/// Optional declarative uninstall configuration for a CLI tool in `fleet.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolUninstall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(
+        rename = "byOs",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub by_os: BTreeMap<String, String>,
+}
+
+impl ToolUninstall {
+    /// Returns true if at least one uninstall command template is configured.
+    pub fn has_command(&self) -> bool {
+        self.command
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.by_os.values().any(|s| !s.trim().is_empty())
+    }
+}
+
 /// Describes a declaratively managed CLI tool in `fleet.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ToolConfig {
@@ -363,8 +419,12 @@ pub struct ToolConfig {
     pub description: Option<String>,
     #[serde(default)]
     pub hosts: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ToolFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<ToolUpgrade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall: Option<ToolUninstall>,
 }
 
 /// Expand a leading `~` or `~/` against `home`.
@@ -550,6 +610,56 @@ impl FleetConfig {
     /// Merges pinned versions including `toolsByOs[os]`.
     pub fn pinned_versions_for_os(&self, os: &str) -> BTreeMap<String, String> {
         self.versions.pinned_versions_for_os(os)
+    }
+
+    /// Returns all supported upgrade tools: built-in `DEFAULT_UPGRADE_TOOLS` followed
+    /// by any declarative `tools.<name>` with an `upgrade` block (sorted, deduplicated).
+    pub fn upgrade_tools(&self) -> Vec<String> {
+        let mut out: Vec<String> = crate::doctor::DEFAULT_UPGRADE_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut seen: BTreeSet<String> = out.iter().cloned().collect();
+        for (name, tool) in &self.tools {
+            if tool.upgrade.as_ref().is_some_and(ToolUpgrade::has_command)
+                && seen.insert(name.clone())
+            {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns true if `tool` is either a built-in upgrade tool or a declarative
+    /// `tools.<name>` with an `upgrade` block.
+    pub fn is_upgrade_tool_for(&self, tool: &str) -> bool {
+        crate::doctor::DEFAULT_UPGRADE_TOOLS.contains(&tool)
+            || self
+                .tools
+                .get(tool)
+                .and_then(|t| t.upgrade.as_ref())
+                .is_some_and(ToolUpgrade::has_command)
+    }
+
+    /// Returns all declarative `tools.<name>` entries that define an `uninstall` block (sorted).
+    pub fn uninstall_tools(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| {
+                tool.uninstall
+                    .as_ref()
+                    .is_some_and(ToolUninstall::has_command)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns true if `tool` has a declarative `tools.<name>.uninstall` block with a command.
+    pub fn is_uninstall_tool_for(&self, tool: &str) -> bool {
+        self.tools
+            .get(tool)
+            .and_then(|t| t.uninstall.as_ref())
+            .is_some_and(ToolUninstall::has_command)
     }
 
     /// Returns all probe targets `(binary, version_args)` for `os`, unioning

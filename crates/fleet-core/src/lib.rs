@@ -8,7 +8,8 @@ pub use doctor::{
 pub use manifest::{
     Account, FleetConfig, GitConfig, GitSigningConfig, GitUserConfig, Host, HostPaseoMeta,
     HostSecretRef, KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
-    SecretSpec, SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, Vault,
+    SecretSpec, SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, ToolUninstall,
+    ToolUpgrade, Vault,
     VersionsConfig, expand_home_path, expected_project_dest, matches_host_scope,
     matches_mcp_host_scope, normalize_repo,
 };
@@ -741,5 +742,135 @@ mod tests {
         ));
         // Empty host_name matches everything (unscoped fallback).
         assert!(matches_mcp_host_scope(Some(&serde_json::json!(["host-a"])), ""));
+    }
+
+    #[test]
+    fn tool_upgrade_manifest_and_doctor_hint() {
+        let dir = make_temp_dir("tool-upgrade");
+        let manifest = serde_json::json!({
+            "tools": {
+                "zeta-cli": {
+                    "hosts": "all",
+                    "upgrade": {
+                        "command": "curl -fsSL https://example.com/zeta/{{version}}/{{os}}-{{arch}} | sh",
+                        "byOs": {
+                            "darwin": "brew install acme/tap/zeta"
+                        },
+                        "latestCommand": "curl -fsSL https://example.com/zeta/latest | sh"
+                    },
+                    "uninstall": {
+                        "command": "rm -f ~/.local/bin/zeta",
+                        "byOs": {
+                            "darwin": "brew uninstall acme/tap/zeta"
+                        }
+                    }
+                },
+                "alpha-cli": {
+                    "hosts": ["host-a"],
+                    "upgrade": {
+                        "command": "echo install alpha {{version}}"
+                    }
+                },
+                "static-only": {
+                    "hosts": "all",
+                    "files": []
+                },
+                "empty-upgrade": {
+                    "hosts": "all",
+                    "upgrade": {},
+                    "uninstall": {}
+                }
+            },
+            "versions": {
+                "tools": {
+                    "alpha-cli": "1.2.0",
+                    "static-only": "0.5.0"
+                }
+            },
+            "hosts": {
+                "host-a": {
+                    "ssh": null,
+                    "role": "cockpit",
+                    "workDir": "/tmp/work",
+                    "harnesses": [],
+                    "profiles": [],
+                    "accounts": {}
+                }
+            }
+        });
+        let fp = dir.join("fleet.json");
+        fs::write(&fp, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        let cfg = FleetConfig::load(&fp).unwrap();
+
+        let zeta = &cfg.tools["zeta-cli"];
+        assert!(zeta.files.is_empty());
+        let zeta_up = zeta.upgrade.as_ref().unwrap();
+        assert_eq!(
+            zeta_up.command.as_deref(),
+            Some("curl -fsSL https://example.com/zeta/{{version}}/{{os}}-{{arch}} | sh")
+        );
+        assert_eq!(
+            zeta_up.by_os.get("darwin").map(String::as_str),
+            Some("brew install acme/tap/zeta")
+        );
+        assert_eq!(
+            zeta_up.latest_command.as_deref(),
+            Some("curl -fsSL https://example.com/zeta/latest | sh")
+        );
+
+        let all_tools = cfg.upgrade_tools();
+        let expected_prefix: Vec<String> = DEFAULT_UPGRADE_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(&all_tools[..expected_prefix.len()], expected_prefix.as_slice());
+        assert_eq!(
+            &all_tools[expected_prefix.len()..],
+            &["alpha-cli".to_string(), "zeta-cli".to_string()]
+        );
+
+        assert!(cfg.is_upgrade_tool_for("pi"));
+        assert!(cfg.is_upgrade_tool_for("alpha-cli"));
+        assert!(cfg.is_upgrade_tool_for("zeta-cli"));
+        assert!(!cfg.is_upgrade_tool_for("static-only"));
+        assert!(!cfg.is_upgrade_tool_for("empty-upgrade"));
+        assert!(!cfg.is_upgrade_tool_for("nonexistent"));
+
+        let zeta_uninst = zeta.uninstall.as_ref().unwrap();
+        assert_eq!(zeta_uninst.command.as_deref(), Some("rm -f ~/.local/bin/zeta"));
+        assert_eq!(
+            zeta_uninst.by_os.get("darwin").map(String::as_str),
+            Some("brew uninstall acme/tap/zeta")
+        );
+        assert_eq!(cfg.uninstall_tools(), vec!["zeta-cli".to_string()]);
+        assert!(cfg.is_uninstall_tool_for("zeta-cli"));
+        assert!(!cfg.is_uninstall_tool_for("alpha-cli"));
+        assert!(!cfg.is_uninstall_tool_for("empty-upgrade"));
+        assert!(!cfg.is_uninstall_tool_for("pi"));
+
+        let mut states = BTreeMap::new();
+        states.insert(
+            "host-a".to_string(),
+            DoctorHostState {
+                error: None,
+                os: Some("linux".into()),
+                agents_rev: "aaa1111".into(),
+                versions: BTreeMap::from([
+                    ("alpha-cli".into(), "1.1.0".into()),
+                    ("static-only".into(), "0.4.0".into()),
+                ]),
+                auth: BTreeMap::new(),
+                services: BTreeMap::new(),
+                tools: BTreeMap::new(),
+                drift: vec![],
+                shell: None,
+            },
+        );
+
+        let alerts = evaluate_doctor(&cfg, &states, Some("aaa1111"), None);
+        assert!(alerts.contains(&"[host-a] alpha-cli 1.1.0 != pinned 1.2.0 -> run: fleet upgrade --host host-a --only alpha-cli".to_string()));
+        assert!(alerts.contains(&"[host-a] static-only 0.4.0 != pinned 0.5.0".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@ use fleet_cli::projects::run_projects;
 use fleet_cli::secrets;
 use fleet_cli::service::{install_service, service_status, uninstall_service};
 use fleet_cli::sync_cmd::run_sync;
+use fleet_cli::uninstall::run_uninstall;
 use fleet_cli::upgrade::run_upgrade;
 use fleet_core::{
     DoctorHostState, FleetConfig, ObservedHost, Paths, SecretsConfig, evaluate_doctor,
@@ -161,6 +162,24 @@ enum Commands {
         /// Print upgrade commands without running them
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Uninstall declaratively configured tools from fleet.json
+    #[command(alias = "remove")]
+    Uninstall {
+        /// Tools to uninstall (required unless --only is specified)
+        tools: Vec<String>,
+        /// Comma-separated tools to uninstall (alternative to positional args)
+        #[arg(long)]
+        only: Option<String>,
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+        /// Print uninstall commands without running them
+        #[arg(long)]
+        dry_run: bool,
+        /// Also remove managed tools.<name>.files targets on each host
+        #[arg(long)]
+        purge: bool,
     },
 }
 
@@ -1070,6 +1089,25 @@ async fn main() -> ExitCode {
                     only.as_deref().unwrap_or(""),
                     latest,
                     dry_run,
+                )
+            }),
+        Commands::Uninstall {
+            tools,
+            only,
+            host,
+            dry_run,
+            purge,
+        } => FleetConfig::load(agents_dir.join("fleet.json"))
+            .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
+            .and_then(|cfg| {
+                run_uninstall(
+                    &cfg,
+                    &agents_dir,
+                    host.as_deref().unwrap_or(""),
+                    &tools,
+                    only.as_deref().unwrap_or(""),
+                    dry_run,
+                    purge,
                 )
             }),
     };

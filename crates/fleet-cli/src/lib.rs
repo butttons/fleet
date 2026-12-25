@@ -5,4 +5,5 @@ pub mod projects;
 pub mod secrets;
 pub mod service;
 pub mod sync_cmd;
+pub mod uninstall;
 pub mod upgrade;

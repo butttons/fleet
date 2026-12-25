@@ -981,6 +981,9 @@ pub fn sync_tools(
         let Some(files) = tool.get("files").and_then(Value::as_array) else {
             continue;
         };
+        if files.is_empty() {
+            continue;
+        }
         let mut tool_ok = true;
         for f_val in files {
             let Some(f_obj) = f_val.as_object() else {

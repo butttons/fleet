@@ -242,7 +242,7 @@ pub fn evaluate_doctor(
                 .map(String::as_str)
                 .unwrap_or("");
             if !cur.is_empty() && cur != want {
-                let hint = if is_upgrade_tool(tool) {
+                let hint = if cfg.is_upgrade_tool_for(tool) {
                     format!(" -> run: fleet upgrade --host {hname} --only {tool}")
                 } else {
                     String::new()
