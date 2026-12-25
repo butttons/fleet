@@ -9,7 +9,8 @@ pub use manifest::{
     Account, FleetConfig, GitConfig, GitSigningConfig, GitUserConfig, Host, HostPaseoMeta,
     HostSecretRef, KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
     SecretSpec, SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, Vault,
-    VersionsConfig, expected_project_dest, matches_host_scope, normalize_repo,
+    VersionsConfig, expand_home_path, expected_project_dest, matches_host_scope,
+    matches_mcp_host_scope, normalize_repo,
 };
 pub use types::{
     McpServerStatus, McpStatus, ObservedHost, ObservedPlugin, ObservedProject, RepoSignal,
@@ -708,5 +709,37 @@ mod tests {
         assert_eq!(alerts, vec!["[stage-b] shell bash != configured zsh"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_home_path_and_mcp_host_scope() {
+        let home = PathBuf::from("/home/alice");
+        assert_eq!(expand_home_path("~", &home), PathBuf::from("/home/alice"));
+        assert_eq!(
+            expand_home_path("~/.local/bin/tool", &home),
+            PathBuf::from("/home/alice/.local/bin/tool")
+        );
+        assert_eq!(
+            expand_home_path("/usr/local/bin/tool", &home),
+            PathBuf::from("/usr/local/bin/tool")
+        );
+        assert_eq!(expand_home_path("tool", &home), PathBuf::from("tool"));
+
+        // Omitted or null defaults to all hosts.
+        assert!(matches_mcp_host_scope(None, "host-a"));
+        assert!(matches_mcp_host_scope(Some(&serde_json::Value::Null), "host-a"));
+        assert!(matches_mcp_host_scope(Some(&serde_json::json!("all")), "host-a"));
+        assert!(matches_mcp_host_scope(Some(&serde_json::json!("host-a")), "host-a"));
+        assert!(!matches_mcp_host_scope(Some(&serde_json::json!("host-a")), "host-b"));
+        assert!(matches_mcp_host_scope(
+            Some(&serde_json::json!(["host-a", "host-c"])),
+            "host-c"
+        ));
+        assert!(!matches_mcp_host_scope(
+            Some(&serde_json::json!(["host-a", "host-c"])),
+            "host-b"
+        ));
+        // Empty host_name matches everything (unscoped fallback).
+        assert!(matches_mcp_host_scope(Some(&serde_json::json!(["host-a"])), ""));
     }
 }

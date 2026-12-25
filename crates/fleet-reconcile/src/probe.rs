@@ -91,7 +91,7 @@ pub struct LocalProbeResult {
 }
 
 /// Build an augmented PATH matching Go's `ProbeScript` `EXTRA_PATHS`.
-fn augmented_path(home: &Path) -> String {
+pub(crate) fn augmented_path(home: &Path) -> String {
     let mut parts: Vec<String> = vec![
         home.join(".local/bin").to_string_lossy().into_owned(),
         home.join(".opencode/bin").to_string_lossy().into_owned(),
@@ -135,20 +135,40 @@ fn augmented_path(home: &Path) -> String {
     parts.join(":")
 }
 
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
 pub(crate) fn find_executable(name: &str, path_env: &str) -> Option<PathBuf> {
     for dir in path_env.split(':') {
         if dir.is_empty() {
             continue;
         }
         let cand = Path::new(dir).join(name);
-        if let Ok(meta) = fs::metadata(&cand)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }
     None
+}
+
+/// Resolve a portable MCP stdio command (`~/` path, absolute/relative path, or bare
+/// command name looked up via `path_env`) to an executable file path.
+pub(crate) fn resolve_mcp_command(cmd: &str, home: &Path, path_env: &str) -> Option<PathBuf> {
+    if cmd.is_empty() {
+        return None;
+    }
+    if cmd == "~" || cmd.starts_with("~/") || cmd.contains('/') {
+        let expanded = fleet_core::expand_home_path(cmd, home);
+        if is_executable_file(&expanded) {
+            Some(expanded)
+        } else {
+            None
+        }
+    } else {
+        find_executable(cmd, path_env)
+    }
 }
 
 /// Extract the first `major.minor.patch[-prerelease]` token without regex deps.
@@ -358,13 +378,7 @@ fn probe_eas_auth(home: &Path) -> String {
 }
 
 fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
-    if raw == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home.join(rest);
-    }
-    PathBuf::from(raw)
+    fleet_core::expand_home_path(raw, home)
 }
 
 fn load_mcp_servers(path: &Path) -> Map<String, Value> {
@@ -384,11 +398,44 @@ fn load_mcp_servers(path: &Path) -> Map<String, Value> {
 /// declaring `mcpTarget` in `fleet.json`.
 /// Never records or prints secret values, env vars, headers, or command args.
 pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
-    let canonical = load_mcp_servers(&agents_dir.join("mcp.json"));
+    probe_mcp_for_host(home, agents_dir, "", path_env)
+}
+
+/// Host-aware MCP probe respecting `hosts.<host_name>.harnesses` and optional per-server
+/// `hosts` scoping in `mcp.json`.
+/// Never records or prints secret values, env vars, headers, or command args.
+pub fn probe_mcp_for_host(
+    home: &Path,
+    agents_dir: &Path,
+    host_name: &str,
+    path_env: &str,
+) -> McpStatus {
+    let raw_canonical = load_mcp_servers(&agents_dir.join("mcp.json"));
+    let mut canonical = Map::new();
+    let mut excluded_canonical = BTreeSet::new();
+    for (name, spec) in &raw_canonical {
+        let hosts_scope = spec.as_object().and_then(|o| o.get("hosts"));
+        if fleet_core::matches_mcp_host_scope(hosts_scope, host_name) {
+            canonical.insert(name.clone(), spec.clone());
+        } else {
+            excluded_canonical.insert(name.clone());
+        }
+    }
 
     let mut harness_cfgs: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     if let Ok(cfg) = fleet_core::FleetConfig::load(agents_dir.join("fleet.json")) {
+        let host_cfg = if !host_name.is_empty() {
+            cfg.hosts.get(host_name)
+        } else {
+            None
+        };
         for (hname, hval) in &cfg.harness {
+            if let Some(h) = host_cfg
+                && !h.harnesses.is_empty()
+                && !h.has_harness(hname)
+            {
+                continue;
+            }
             if let Some(target) = hval
                 .get("mcpTarget")
                 .and_then(Value::as_str)
@@ -406,7 +453,9 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
     }
     for map in harness_cfgs.values() {
         for k in map.keys() {
-            all_names.insert(k.clone());
+            if !excluded_canonical.contains(k) {
+                all_names.insert(k.clone());
+            }
         }
     }
 
@@ -433,13 +482,7 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
                 .and_then(|s| s.get("command"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let ok = if cmd.is_empty() {
-                false
-            } else if cmd.contains('/') {
-                Path::new(cmd).exists()
-            } else {
-                find_executable(cmd, path_env).is_some()
-            };
+            let ok = resolve_mcp_command(cmd, home, path_env).is_some();
             ("stdio".to_string(), ok)
         };
 
@@ -554,7 +597,7 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
             if let Ok(out) = run_cmd_timeout(
                 &exe_str,
                 &["mcp", "list"],
-                None,
+                Some(home),
                 &[("PATH", path_env)],
                 Duration::from_secs(8),
             ) && out.success
@@ -1263,7 +1306,7 @@ pub fn probe_local_host(
 
     let shell = probe_shell(&home, &path_env);
     let deadbolt = probe_deadbolt(&path_env);
-    let mcp = probe_mcp(&home, agents_dir, &path_env);
+    let mcp = probe_mcp_for_host(&home, agents_dir, host_name, &path_env);
     let tools = probe_tools(&home, agents_dir, host_name);
     let drift = check_drift(&home, agents_dir, host_name);
 

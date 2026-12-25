@@ -367,6 +367,17 @@ pub struct ToolConfig {
     pub files: Vec<ToolFile>,
 }
 
+/// Expand a leading `~` or `~/` against `home`.
+pub fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 /// Reports whether `host_name` is included in a host scope (`"all"`, a host name string, or an array of host names).
 pub fn matches_host_scope(scope: Option<&serde_json::Value>, host_name: &str) -> bool {
     match scope {
@@ -376,6 +387,20 @@ pub fn matches_host_scope(scope: Option<&serde_json::Value>, host_name: &str) ->
             arr.iter().any(|v| v.as_str() == Some(host_name))
         }
         _ => false,
+    }
+}
+
+/// Reports whether an MCP server entry applies to `host_name`.
+///
+/// An omitted or `null` `hosts` field defaults to all hosts for backwards compatibility.
+/// When `host_name` is empty, returns `true`.
+pub fn matches_mcp_host_scope(scope: Option<&serde_json::Value>, host_name: &str) -> bool {
+    if host_name.is_empty() {
+        return true;
+    }
+    match scope {
+        None | Some(serde_json::Value::Null) => true,
+        Some(_) => matches_host_scope(scope, host_name),
     }
 }
 
