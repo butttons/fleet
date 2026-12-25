@@ -97,7 +97,6 @@
       "notes": "General-purpose coding worker"
     }
   },
-  "secrets": {},
   "accounts": {
     "gh-dev": {
       "service": "github",
@@ -116,8 +115,7 @@
       "profiles": ["worker"],
       "accounts": {
         "gh": "gh-dev"
-      },
-      "secrets": {}
+      }
     },
     "build-box": {
       "ssh": "build-box",
@@ -128,8 +126,7 @@
       "profiles": ["worker"],
       "accounts": {
         "gh": "gh-dev"
-      },
-      "secrets": {}
+      }
     }
   },
   "projectGroups": {

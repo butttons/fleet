@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/butttons/fleet/main/schemas/fleet.schema.json",
   "title": "Fleet Manifest",
-  "description": "Declarative manifest for a single-machine or multi-host AI coding agent fleet (versions, harness configs, profiles, secrets, accounts, hosts, and projects).",
+  "description": "Declarative manifest for a single-machine or multi-host AI coding agent fleet (versions, harness configs, profiles, accounts, hosts, and projects).",
   "type": "object",
   "required": [
     "hosts"
@@ -128,11 +128,6 @@
       "description": "Record<profileId, AgentProfile>",
       "additionalProperties": { "$ref": "#/$defs/agentProfile" }
     },
-    "secrets": {
-      "type": "object",
-      "description": "Record<secretId, SecretRef> — metadata/IDs only, never secret values",
-      "additionalProperties": { "$ref": "#/$defs/secretItem" }
-    },
     "accounts": {
       "type": "object",
       "description": "Record<accountId, Account>",
@@ -241,36 +236,6 @@
         "options": { "type": "object" },
         "notes": { "type": "string" },
         "paseo": { "$ref": "#/$defs/paseoProfileAdapter" }
-      }
-    },
-    "secretItem": {
-      "type": "object",
-      "required": ["provider", "fields"],
-      "additionalProperties": true,
-      "properties": {
-        "provider": { "type": "string", "minLength": 1 },
-        "account": { "type": "string" },
-        "keychainService": { "type": "string" },
-        "vmEnvFile": { "type": "string" },
-        "vault": { "type": "string" },
-        "vaultId": { "type": "string" },
-        "item": { "type": "string" },
-        "itemId": { "type": "string" },
-        "fields": {
-          "type": "array",
-          "items": { "type": "string" },
-          "minItems": 1,
-          "uniqueItems": true
-        }
-      }
-    },
-    "secretRef": {
-      "type": "object",
-      "required": ["id", "field"],
-      "additionalProperties": false,
-      "properties": {
-        "id": { "type": "string" },
-        "field": { "type": "string" }
       }
     },
     "account": {
@@ -397,10 +362,6 @@
         "accounts": {
           "type": "object",
           "additionalProperties": { "type": ["string", "null"] }
-        },
-        "secrets": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/secretRef" }
         }
       }
     },

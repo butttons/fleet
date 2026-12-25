@@ -176,7 +176,6 @@
       }
     }
   },
-  "secrets": {},
   "accounts": {
     "gh-alice": {
       "service": "github",
@@ -210,8 +209,7 @@
         "gh": "gh-alice",
         "claude": "claude-alice",
         "agy": "agy-alice"
-      },
-      "secrets": {}
+      }
     },
     "home-server": {
       "ssh": "home-server",
@@ -228,8 +226,7 @@
       "accounts": {
         "gh": "gh-alice",
         "claude": "claude-alice"
-      },
-      "secrets": {}
+      }
     },
     "cloud-vm": {
       "ssh": "cloud-vm",
@@ -244,8 +241,7 @@
       },
       "accounts": {
         "gh": "gh-alice"
-      },
-      "secrets": {}
+      }
     }
   },
   "projectGroups": {

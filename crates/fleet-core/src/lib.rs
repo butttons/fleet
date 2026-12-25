@@ -7,8 +7,8 @@ pub use doctor::{
 };
 pub use manifest::{
     Account, FleetConfig, GitConfig, GitSigningConfig, GitUserConfig, Host, HostPaseoMeta,
-    HostSecretRef, KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
-    SecretSpec, SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, ToolUninstall,
+    KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
+    SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, ToolUninstall,
     ToolUpgrade, Vault,
     VersionsConfig, expand_home_path, expected_project_dest, matches_host_scope,
     matches_mcp_host_scope, normalize_repo,
@@ -95,14 +95,6 @@ mod tests {
                     "host": "github.com"
                 }
             },
-            "secrets": {
-                "api-keys": {
-                    "provider": "1password",
-                    "vault": "Env",
-                    "item": "API_KEYS",
-                    "fields": ["host_a_key"]
-                }
-            },
             "hosts": {
                 "host-a": {
                     "ssh": null,
@@ -110,8 +102,7 @@ mod tests {
                     "workDir": "/Users/alice/Work",
                     "harnesses": ["paseo", "pi"],
                     "profiles": ["worker"],
-                    "accounts": { "gh": "gh-alice" },
-                    "secrets": { "pi": { "id": "api-keys", "field": "host_a_key" } }
+                    "accounts": { "gh": "gh-alice" }
                 },
                 "host-b": {
                     "ssh": "host-b",
@@ -120,8 +111,7 @@ mod tests {
                     "workDir": "/Users/alice/agent",
                     "harnesses": ["paseo", "pi"],
                     "profiles": ["worker"],
-                    "accounts": { "gh": "gh-alice" },
-                    "secrets": {}
+                    "accounts": { "gh": "gh-alice" }
                 },
                 "host-c": {
                     "ssh": "host-c",
@@ -129,8 +119,7 @@ mod tests {
                     "workDir": "/root/code",
                     "harnesses": ["paseo", "pi"],
                     "profiles": ["worker"],
-                    "accounts": {},
-                    "secrets": {}
+                    "accounts": {}
                 }
             },
             "projectGroups": {
@@ -458,10 +447,9 @@ mod tests {
         assert!(matches_host_scope(Some(&serde_json::json!("host-a")), "host-a"));
         assert!(!matches_host_scope(Some(&serde_json::json!("host-a")), "host-b"));
 
-        let sanitized = cfg.sanitize_fleet_raw();
-        assert!(sanitized.get("tools").and_then(|v| v.as_object()).is_some());
-        assert!(sanitized["tools"].get("deadbolt").is_some());
-        assert!(sanitized["tools"].get("sim").is_some());
+        assert!(cfg.raw.get("tools").and_then(|v| v.as_object()).is_some());
+        assert!(cfg.raw["tools"].get("deadbolt").is_some());
+        assert!(cfg.raw["tools"].get("sim").is_some());
     }
 
     #[test]

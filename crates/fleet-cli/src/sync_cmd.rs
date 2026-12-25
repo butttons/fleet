@@ -42,7 +42,7 @@ pub fn run_sync(
     let fleet_path = agents_dir.join("fleet.json");
     let cfg = FleetConfig::load(&fleet_path)
         .with_context(|| format!("load {}", fleet_path.display()))?;
-    let fleet_json = cfg.sanitize_fleet_raw();
+    let fleet_json = cfg.raw.clone();
     let home = home_dir()?;
 
     if local {

@@ -148,7 +148,6 @@ export interface FleetSnapshot {
     }
     harness: Record<string, any>
     profiles: Record<string, Profile>
-    secrets: Record<string, { provider: string; vault: string; item: string; fields: string[] }>
     accounts: Record<string, Account>
     hosts: Record<string, Host>
     projectGroups: Record<string, string[]>

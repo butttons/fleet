@@ -738,7 +738,7 @@ fn build_initial_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
     Ok(json!({
         "generatedAt": Value::Null,
         "rev": local_git_rev(&paths.agents_dir),
-        "manifest": cfg.sanitize_fleet_raw(),
+        "manifest": cfg.raw.clone(),
         "status": {},
         "usage": {},
         "projects": {},
@@ -846,7 +846,7 @@ async fn collect_snapshot(paths: &FleetPaths, explicit_host: Option<&str>) -> Re
     Ok(json!({
         "generatedAt": format_rfc3339_utc(now_secs),
         "rev": cockpit_rev,
-        "manifest": cfg.sanitize_fleet_raw(),
+        "manifest": cfg.raw.clone(),
         "status": Value::Object(status_map.clone()),
         "usage": Value::Object(usage_map),
         "projects": compute_projects_matrix(&cfg, &bundles),

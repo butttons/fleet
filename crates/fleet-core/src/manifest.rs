@@ -211,40 +211,6 @@ pub struct Account {
     pub host: Option<String>,
 }
 
-/// Secret reference specification in `fleet.json`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct SecretSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    #[serde(
-        rename = "keychainService",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub keychain_service: Option<String>,
-    #[serde(rename = "vmEnvFile", default, skip_serializing_if = "Option::is_none")]
-    pub vm_env_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault: Option<String>,
-    #[serde(rename = "vaultId", default, skip_serializing_if = "Option::is_none")]
-    pub vault_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<String>,
-    #[serde(rename = "itemId", default, skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<String>,
-    #[serde(default)]
-    pub fields: Vec<String>,
-}
-
-/// Points to a secret ID and field name on a host.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct HostSecretRef {
-    pub id: String,
-    pub field: String,
-}
-
 /// Optional Paseo serverId and peers metadata for a host.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct HostPaseoMeta {
@@ -281,8 +247,6 @@ pub struct Host {
     pub paseo: Option<HostPaseoMeta>,
     #[serde(default)]
     pub accounts: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    pub secrets: BTreeMap<String, HostSecretRef>,
     #[serde(rename = "exeGateway", default)]
     pub exe_gateway: bool,
     #[serde(rename = "piRoam", default)]
@@ -464,18 +428,6 @@ pub fn matches_mcp_host_scope(scope: Option<&serde_json::Value>, host_name: &str
     }
 }
 
-const SAFE_SECRET_KEYS: &[&str] = &[
-    "provider",
-    "account",
-    "keychainService",
-    "vmEnvFile",
-    "vault",
-    "vaultId",
-    "item",
-    "itemId",
-    "fields",
-];
-
 /// Declarative git user identity in `fleet.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitUserConfig {
@@ -541,8 +493,6 @@ pub struct FleetConfig {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub accounts: BTreeMap<String, Account>,
-    #[serde(default)]
-    pub secrets: BTreeMap<String, SecretSpec>,
     #[serde(rename = "projectGroups", default)]
     pub project_groups: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -574,32 +524,6 @@ impl FleetConfig {
             host.name = name.clone();
         }
         Ok(cfg)
-    }
-
-    /// Returns a copy of raw `fleet.json` with `secrets` restricted to safe metadata keys.
-    /// Other top-level keys (including `tools`) pass through unchanged.
-    pub fn sanitize_fleet_raw(&self) -> serde_json::Value {
-        let Some(raw_obj) = self.raw.as_object() else {
-            return serde_json::Value::Object(serde_json::Map::new());
-        };
-        let mut out = raw_obj.clone();
-        let mut clean_secrets = serde_json::Map::new();
-        if let Some(raw_secrets) = raw_obj.get("secrets").and_then(|v| v.as_object()) {
-            for (sid, meta) in raw_secrets {
-                let Some(meta_obj) = meta.as_object() else {
-                    continue;
-                };
-                let mut entry = serde_json::Map::new();
-                for &sk in SAFE_SECRET_KEYS {
-                    if let Some(val) = meta_obj.get(sk) {
-                        entry.insert(sk.to_string(), val.clone());
-                    }
-                }
-                clean_secrets.insert(sid.clone(), serde_json::Value::Object(entry));
-            }
-        }
-        out.insert("secrets".to_string(), serde_json::Value::Object(clean_secrets));
-        serde_json::Value::Object(out)
     }
 
     /// Merges cross-platform pinned versions (`ades`, `harnesses`, `tools`, `toolchains`).
@@ -1010,22 +934,6 @@ impl FleetConfig {
                     errors.push(format!(
                         "hosts.{hname}.accounts.{slot}: unknown account '{acc_id}'"
                     ));
-                }
-            }
-            for (slot, sref) in &h.secrets {
-                match self.secrets.get(&sref.id) {
-                    None => errors.push(format!(
-                        "hosts.{hname}.secrets.{slot}: unknown secret '{}'",
-                        sref.id
-                    )),
-                    Some(sec) => {
-                        if !sec.fields.iter().any(|f| f == &sref.field) {
-                            errors.push(format!(
-                                "hosts.{hname}.secrets.{slot}: unknown field '{}' on secret '{}'",
-                                sref.field, sref.id
-                            ));
-                        }
-                    }
                 }
             }
         }
