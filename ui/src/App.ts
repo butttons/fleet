@@ -8,7 +8,7 @@ import { FleetSnapshot } from "./domain.ts"
 import { feed, requestRefresh } from "./feed.ts"
 import { Message, Page, ProjectPRSchema, Tab } from "./message.ts"
 import { Mobile } from "./Mobile.ts"
-import { type Freshness, ViewSwitch } from "./parts.ts"
+import { type Freshness, setCustomIcons, ViewSwitch } from "./parts.ts"
 import { Vaults } from "./Vaults.ts"
 
 const COMPACT = "(max-width: 819px)"
@@ -126,6 +126,7 @@ export const App = Html.component({
       )
     }
     const freshness: Freshness = failed ? "stale" : snapshot.generatedAt === null ? "probing" : "live"
+    setCustomIcons(snapshot.customIcons)
     const popover: ProjectPopoverState = model.openProject === null
       ? null
       : { id: model.openProject, loading: model.prLoading, error: model.prError, prs: model.prItems }

@@ -36,7 +36,19 @@ export const ViewSwitch = <Msg>(h: Html.H<Msg>, active: Page, pick: (page: Page)
 export type Freshness = "live" | "probing" | "stale"
 
 const iconFiles = import.meta.glob<string>("./icons/*.{svg,png}", { eager: true, query: "?url", import: "default" })
-const iconUrl = (name: string) => iconFiles[`./icons/${name}.svg`] ?? iconFiles[`./icons/${name}.png`]
+let lastCustomIcons: ReadonlyArray<string> | undefined
+let customIconSet: ReadonlySet<string> = new Set()
+
+export const setCustomIcons = (icons: ReadonlyArray<string> | undefined) => {
+  if (icons === lastCustomIcons) return
+  lastCustomIcons = icons
+  customIconSet = new Set(icons ?? [])
+}
+
+const iconUrl = (name: string) =>
+  iconFiles[`./icons/${name}.svg`] ??
+  iconFiles[`./icons/${name}.png`] ??
+  (customIconSet.has(name) ? `/api/icons/${encodeURIComponent(name)}` : undefined)
 
 export const GlyphIcon = <Msg>(h: Html.H<Msg>, name: GlyphName, size: number, label?: string) => {
   const glyph: Glyph = glyphs[name]

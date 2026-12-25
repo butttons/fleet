@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +19,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::UiOptions;
 use crate::deadbolt::{self, DeadboltState, json_response};
-use crate::snapshot::{FleetPaths, PrCache, SnapshotStore};
+use crate::snapshot::{FleetPaths, PrCache, SnapshotStore, is_valid_icon_name};
 
 const SSE_KEEPALIVE: Duration = Duration::from_secs(20);
 
@@ -27,6 +27,7 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(20);
 struct AppState {
     store: Arc<SnapshotStore>,
     pr_cache: Arc<PrCache>,
+    agents_dir: PathBuf,
     dist_dir: PathBuf,
 }
 
@@ -39,6 +40,7 @@ pub fn build_router(
     let app_state = Arc::new(AppState {
         store,
         pr_cache,
+        agents_dir: paths.agents_dir.clone(),
         dist_dir,
     });
     let deadbolt_state = DeadboltState::new(paths);
@@ -48,6 +50,7 @@ pub fn build_router(
         .route("/api/snapshot", get(handle_snapshot))
         .route("/api/events", get(handle_events))
         .route("/api/project-prs", get(handle_project_prs))
+        .route("/api/icons/{name}", get(handle_custom_icon))
         .with_state(Arc::clone(&app_state));
 
     Router::new()
@@ -181,6 +184,57 @@ async fn handle_project_prs(
     }
 }
 
+async fn handle_custom_icon(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if !is_valid_icon_name(&name) {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "invalid icon name"}));
+    }
+
+    let dirs = [
+        state.agents_dir.join("icons"),
+        state.agents_dir.join("ui").join("src").join("icons"),
+    ];
+    for ext in ["svg", "png"] {
+        let filename = format!("{name}.{ext}");
+        for dir in &dirs {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                if let (Ok(canon_dir), Ok(canon_file)) = (
+                    std::fs::canonicalize(dir),
+                    std::fs::canonicalize(&candidate),
+                ) {
+                    if !canon_file.starts_with(&canon_dir) {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": "invalid icon path"}),
+                        );
+                    }
+                }
+                let Ok(bytes) = tokio::fs::read(&candidate).await else {
+                    continue;
+                };
+                let ctype = if ext == "svg" {
+                    "image/svg+xml"
+                } else {
+                    "image/png"
+                };
+                let mut resp = (StatusCode::OK, bytes).into_response();
+                resp.headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=3600"),
+                );
+                return resp;
+            }
+        }
+    }
+
+    json_response(StatusCode::NOT_FOUND, json!({"error": "icon not found"}))
+}
+
 async fn handle_static(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let req_path = uri.path();
     if req_path.starts_with("/api/") {
@@ -277,5 +331,112 @@ fn mime_for_path(path: &Path) -> &'static str {
         Some("woff") => "font/woff",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn make_temp_agents_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-server-icons-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "versions": { "harnesses": { "claude": "1.0.0" } },
+            "hosts": { "host-a": { "home": "/Users/alice", "harnesses": ["claude"] } },
+            "projects": {}
+        });
+        std::fs::write(dir.join("fleet.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        dir
+    }
+
+    async fn raw_http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let body = buf[split + 4..].to_vec();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head, body)
+    }
+
+    #[tokio::test]
+    async fn custom_icon_endpoint_serves_svg_png_and_rejects_traversal() {
+        let agents_dir = make_temp_agents_dir();
+        let icons_dir = agents_dir.join("icons");
+        let ui_icons_dir = agents_dir.join("ui").join("src").join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        std::fs::create_dir_all(&ui_icons_dir).unwrap();
+
+        std::fs::write(icons_dir.join("alpha.svg"), b"<svg>primary</svg>").unwrap();
+        std::fs::write(ui_icons_dir.join("alpha.svg"), b"<svg>fallback</svg>").unwrap();
+        std::fs::write(ui_icons_dir.join("beta.png"), b"\x89PNG").unwrap();
+
+        let paths = FleetPaths::resolve(Some(agents_dir.clone())).unwrap();
+        let store =
+            SnapshotStore::new(paths.clone(), Some("host-a".into()), Duration::from_secs(60))
+                .unwrap();
+        let pr_cache = Arc::new(PrCache::new());
+        let app = build_router(paths, store, pr_cache, agents_dir.join("ui").join("dist"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // SVG from <agents_dir>/icons/ takes precedence over ui/src/icons/.
+        let (status, head, body) = raw_http_get(addr, "/api/icons/alpha").await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("content-type: image/svg+xml"));
+        assert!(head.to_ascii_lowercase().contains("cache-control: public, max-age=3600"));
+        assert_eq!(&body[..], b"<svg>primary</svg>");
+
+        // PNG fallback from <agents_dir>/ui/src/icons/.
+        let (status, head, body) = raw_http_get(addr, "/api/icons/beta").await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("content-type: image/png"));
+        assert_eq!(&body[..], b"\x89PNG");
+
+        // Missing icon returns 404.
+        let (status, _, _) = raw_http_get(addr, "/api/icons/missing").await;
+        assert_eq!(status, 404);
+
+        // Path traversal is rejected with 400 or 404.
+        for bad in [
+            "/api/icons/..%2Ffleet.json",
+            "/api/icons/..%2F..%2Fetc%2Fpasswd",
+            "/api/icons/a..b",
+        ] {
+            let (status, _, _) = raw_http_get(addr, bad).await;
+            assert!(
+                status == 400 || status == 404,
+                "expected 400 or 404 for {bad}, got {status}"
+            );
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&agents_dir);
     }
 }
