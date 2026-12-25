@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED="${TAG#v}"
+          ACTUAL="$(awk '
+            /^\[workspace\.package\]/ { in_section=1; next }
+            /^\[/ { in_section=0 }
+            in_section && $1 == "version" { gsub(/["[:space:]]/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          echo "Tag version: $EXPECTED | Cargo.toml workspace version: $ACTUAL"
+          if [ -z "$ACTUAL" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "error: release tag ($TAG) does not match Cargo.toml [workspace.package] version ($ACTUAL)" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Build UI bundle
+        run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui build
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            deployment_target: "11.0"
+            runnable: true
+          - os: darwin
+            arch: amd64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            deployment_target: "11.0"
+            runnable: false
+          - os: linux
+            arch: amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            deployment_target: ""
+            runnable: true
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deployment_target: ""
+            runnable: true
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build fleet binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        run: cargo build --release --locked --bin fleet --target ${{ matrix.target }}
+
+      - name: Package and verify release archive
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          OS: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          RUNNABLE: ${{ matrix.runnable }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist probe
+          ARCHIVE="dist/fleet_${OS}_${ARCH}.tar.gz"
+          tar -C "target/${TARGET}/release" -czf "$ARCHIVE" fleet
+          tar -xzf "$ARCHIVE" -C probe
+          if [ "$RUNNABLE" = "true" ]; then
+            GOT="$(./probe/fleet --version)"
+            echo "Built binary reports: $GOT"
+            EXPECTED="${TAG#v}"
+            case "$GOT" in
+              *"$EXPECTED"*) ;;
+              *)
+                echo "error: binary version ($GOT) does not contain $EXPECTED" >&2
+                exit 1
+                ;;
+            esac
+          else
+            INFO="$(file probe/fleet)"
+            echo "Cross-built binary: $INFO"
+            case "$INFO" in
+              *x86_64*) ;;
+              *)
+                echo "error: expected x86_64 binary, got: $INFO" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/fleet_${{ matrix.os }}_${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber

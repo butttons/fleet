@@ -1,0 +1,24 @@
+{
+  "$schema": "../schemas/fleet.schema.json",
+  "versions": {
+    "harnesses": {
+      "claude": "2.1.0"
+    }
+  },
+  "harness": {
+    "claude": {
+      "instructionsTarget": "~/.claude/CLAUDE.md",
+      "skillsTarget": "~/.claude/skills",
+      "mcpTarget": "~/.claude.json",
+      "settingsTarget": "~/.claude/settings.json"
+    }
+  },
+  "hosts": {
+    "laptop": {
+      "role": "cockpit",
+      "workDir": "~/code",
+      "harnesses": ["claude"]
+    }
+  },
+  "projects": {}
+}

@@ -1,0 +1,10 @@
+[package]
+name = "fleet-reconcile"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fleet-core = { path = "../fleet-core" }
+serde.workspace = true
+serde_json.workspace = true

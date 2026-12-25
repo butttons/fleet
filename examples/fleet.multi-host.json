@@ -1,0 +1,157 @@
+{
+  "$schema": "../schemas/fleet.schema.json",
+  "skills": {
+    "localOnly": ["machine-specific-notes"]
+  },
+  "git": {
+    "user": {
+      "name": "Dev User",
+      "email": "dev@example.com"
+    },
+    "signing": {
+      "enabled": true,
+      "format": "ssh",
+      "defaultKey": "~/.ssh/id_ed25519.pub",
+      "hostKeys": {
+        "build-box": "~/.ssh/build_box_ed25519.pub"
+      }
+    },
+    "coAuthor": {
+      "enabled": true,
+      "harnesses": {
+        "claude": {
+          "label": "Claude",
+          "email": "claude@example.com"
+        },
+        "pi": {
+          "label": "Pi",
+          "email": "pi@example.com"
+        }
+      }
+    }
+  },
+  "tools": {
+    "my-cli": {
+      "description": "Shared CLI configuration with per-host override",
+      "hosts": "all",
+      "files": [
+        {
+          "target": "~/.config/my-cli/config.toml",
+          "format": "toml-merge",
+          "mode": "0600",
+          "content": {
+            "telemetry": false,
+            "api_token": "{{ deadbolt://personal/my-cli/api_token }}"
+          },
+          "hostOverrides": {
+            "build-box": {
+              "telemetry": true
+            }
+          }
+        }
+      ]
+    }
+  },
+  "versions": {
+    "harnesses": {
+      "claude": "2.1.0",
+      "pi": "1.0.0"
+    },
+    "tools": {
+      "gh": "2.65.0",
+      "node": "22.14.0",
+      "rustc": "1.85.0"
+    }
+  },
+  "harness": {
+    "claude": {
+      "instructionsTarget": "~/.claude/CLAUDE.md",
+      "skillsTarget": "~/.claude/skills",
+      "mcpTarget": "~/.claude.json",
+      "settingsTarget": "~/.claude/settings.json"
+    },
+    "pi": {
+      "instructionsTarget": "~/.pi/agent/AGENTS.md",
+      "mcpTarget": "~/.pi/agent/mcp.json",
+      "settingsTarget": "~/.pi/agent/settings.json",
+      "defaultProvider": "anthropic",
+      "defaultModel": "claude-sonnet-4-5",
+      "enabledModels": ["anthropic/claude-sonnet-4-5"]
+    },
+    "agy": {
+      "instructionsTarget": "~/.gemini/GEMINI.md",
+      "mcpTarget": "~/.gemini/antigravity/mcp_config.json"
+    },
+    "codex": {
+      "instructionsTarget": "~/.codex/AGENTS.md"
+    },
+    "paseo": {
+      "configTarget": "~/.paseo/config.json"
+    }
+  },
+  "profiles": {
+    "worker": {
+      "name": "Worker",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "notes": "General-purpose coding worker"
+    }
+  },
+  "secrets": {},
+  "accounts": {
+    "gh-dev": {
+      "service": "github",
+      "identity": "dev-user",
+      "host": "github.com"
+    }
+  },
+  "hosts": {
+    "laptop": {
+      "ssh": null,
+      "role": "cockpit",
+      "aliases": ["laptop-local"],
+      "icon": "macbook",
+      "workDir": "~/code",
+      "harnesses": ["claude", "pi"],
+      "profiles": ["worker"],
+      "accounts": {
+        "gh": "gh-dev"
+      },
+      "secrets": {}
+    },
+    "build-box": {
+      "ssh": "build-box",
+      "role": "remote builder",
+      "icon": "server",
+      "workDir": "/home/dev/code",
+      "harnesses": ["claude", "pi"],
+      "profiles": ["worker"],
+      "accounts": {
+        "gh": "gh-dev"
+      },
+      "secrets": {}
+    }
+  },
+  "projectGroups": {
+    "all-hosts": ["laptop", "build-box"],
+    "local-only": ["laptop"]
+  },
+  "projects": {
+    "web-app": {
+      "repo": "acme/web-app",
+      "group": "all-hosts",
+      "role": "main",
+      "visibility": "private",
+      "hostPaths": {
+        "laptop": "apps/web-app"
+      }
+    },
+    "cli-tool": {
+      "repo": "acme/cli-tool",
+      "group": "local-only",
+      "extraHosts": ["build-box"],
+      "role": "main",
+      "visibility": "public"
+    }
+  }
+}

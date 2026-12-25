@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fleet-core",
+    "crates/fleet-mesh",
+    "crates/fleet-reconcile",
+    "crates/fleet-ui",
+    "crates/fleet-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+iroh = "1.7.0"
+iroh-blobs = "0.103.1"
+iroh-docs = "0.101.0"
+iroh-gossip = "0.101.0"
+iroh-tickets = "1.0.0"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

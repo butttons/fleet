@@ -1,0 +1,1083 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use fleet_cli::accounts::run_accounts;
+use fleet_cli::daemon::{now_ms, probe_observed_local, run_daemon};
+use fleet_cli::ipc::{self, IpcRequest, IpcResponse};
+use fleet_cli::projects::run_projects;
+use fleet_cli::secrets;
+use fleet_cli::service::{install_service, service_status, uninstall_service};
+use fleet_cli::sync_cmd::run_sync;
+use fleet_cli::upgrade::run_upgrade;
+use fleet_core::{
+    FleetConfig, ObservedHost, Paths, SecretsConfig, expected_project_dest, normalize_repo,
+};
+use fleet_mesh::{FleetDocMeta, MeshNode};
+use fleet_reconcile::{PullOutcome, ShimStatus, install_git_shim, pull_repo_ff_only};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "fleet",
+    version,
+    about = "Event-driven P2P fleet orchestrator and reconciler"
+)]
+struct Cli {
+    /// Override the agents directory containing fleet.json and secrets.json
+    #[arg(long, global = true)]
+    agents_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run the event-driven fleet daemon (iroh mesh + Unix IPC)
+    Daemon {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Override local host identity from fleet.json
+        #[arg(long = "as")]
+        host: Option<String>,
+        /// Run mesh in local-only mode (no relay/DNS discovery)
+        #[arg(long, hide = true)]
+        local: bool,
+    },
+    /// Initialize a new fleet document and print a shareable DocTicket
+    Init {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        local: bool,
+    },
+    /// Join an existing fleet document using a DocTicket
+    Join {
+        ticket: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        local: bool,
+    },
+    /// Print the current fleet DocTicket invite
+    Invite {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Emit a repository push signal to the local fleet daemon
+    EmitPush {
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Show live observed status across all fleet hosts
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Check observed fleet snapshots against fleet.json pinned versions, drift, and auth
+    Doctor {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Validate fleet.json and secrets.json
+    Validate,
+    /// Manage local project checkouts
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsAction,
+    },
+    /// Install the transparent ~/.local/bin/git push-signal shim
+    InstallGitShim,
+    /// Publish desired config files (fleet.json, SYSTEM.md, secrets.json, skills/) to the fleet mesh
+    PublishDesired {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Install, remove, or inspect the fleet daemon OS service
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Serve the Fleet Telemetry UI HTTP server
+    Ui {
+        /// Bind address
+        #[arg(long, alias = "bind", default_value = fleet_ui::DEFAULT_BIND)]
+        host: String,
+        /// Bind port
+        #[arg(long, default_value_t = fleet_ui::DEFAULT_PORT)]
+        port: u16,
+        /// Override local host identity from fleet.json
+        #[arg(long = "as")]
+        as_host: Option<String>,
+    },
+    /// Sync ~/.agents across hosts via rsync and apply fleet.json locally
+    Sync {
+        /// Only sync the local host
+        #[arg(long)]
+        local: bool,
+        /// Override local host identity from fleet.json (for --local)
+        #[arg(long = "as")]
+        as_host: Option<String>,
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Manage Deadbolt secret manifest and vaults
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+    /// Show the canonical account matrix from fleet.json
+    Accounts {
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Align installed tools to pinned versions in fleet.json
+    Upgrade {
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+        /// Comma-separated tools to upgrade
+        #[arg(long)]
+        only: Option<String>,
+        /// Ignore pinned versions and upgrade to latest
+        #[arg(long)]
+        latest: bool,
+        /// Print upgrade commands without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretsAction {
+    /// Validate secrets.json against fleet.json
+    Validate,
+    /// Compare Deadbolt vaults/items against secrets.json (masked metadata only)
+    Status {
+        /// Target host from fleet.json (default: local)
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Sync secret sources into Deadbolt vaults
+    Sync {
+        /// Preview items without reading secrets
+        #[arg(long)]
+        dry_run: bool,
+        /// Filter to a single Deadbolt vault
+        #[arg(long)]
+        vault: Option<String>,
+        /// Filter to a single item name
+        #[arg(long)]
+        item: Option<String>,
+    },
+    /// Inject Deadbolt secrets into an item's targetFile via ephemeral 0600 template
+    Hydrate {
+        /// Project or item name from secrets.json
+        target: String,
+        /// Override target repo root directory
+        #[arg(long)]
+        dir: Option<String>,
+    },
+    /// Run a command with secrets injected via deadbolt run
+    Run {
+        /// Item name from secrets.json
+        item: String,
+        /// Command and arguments (after --)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Push KEY=VALUE pairs from file or stdin into Deadbolt as :secret fields
+    Push {
+        /// Target Deadbolt vault name
+        vault: String,
+        /// Target Deadbolt item name
+        item: String,
+        /// Path to KEY=VALUE file (defaults to stdin)
+        #[arg(long)]
+        file: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceAction {
+    /// Install and start the fleet daemon service (LaunchAgent on macOS, systemd on Linux)
+    Install {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Override local host identity from fleet.json
+        #[arg(long = "as")]
+        host: Option<String>,
+    },
+    /// Stop and remove the fleet daemon service
+    Uninstall,
+    /// Show the fleet daemon service status
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum ProjectsAction {
+    /// Show project checkout and Paseo registration status across hosts
+    Status {
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Clone missing repos, fix origins, and register projects in Paseo
+    Sync {
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
+        /// Preview sync actions without modifying hosts
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Safely fast-forward-pull managed project(s) on this host
+    Pull {
+        /// Optional project name from fleet.json
+        name: Option<String>,
+        /// Optional working directory to match or pull
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Check status without modifying working trees
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit.unwrap_or_else(|| Paths::default().fleet_data_dir)
+}
+
+fn resolve_agents_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Some(env_dir) = std::env::var_os("FLEET_AGENTS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_dir);
+    }
+    let default_dir = Paths::default().agents_dir;
+    if default_dir.join("fleet.json").exists() {
+        return default_dir;
+    }
+    if Path::new("fleet.json").exists() {
+        return PathBuf::from(".");
+    }
+    if Path::new("../fleet.json").exists() {
+        return PathBuf::from("..");
+    }
+    default_dir
+}
+
+fn resolve_local_host_name(agents_dir: &Path) -> String {
+    if let Ok(cfg) = FleetConfig::load(agents_dir.join("fleet.json"))
+        && let Ok((name, _)) = cfg.resolve_local_host("", agents_dir)
+    {
+        return name;
+    }
+    if let Ok(hn) = std::env::var("HOSTNAME")
+        && !hn.trim().is_empty()
+    {
+        return hn.trim().to_string();
+    }
+    if let Ok(out) = Command::new("hostname").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "local".to_string()
+}
+
+fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("FLEET_GIT_SHIM", "1")
+        .output()
+        .with_context(|| format!("run git {:?} in {}", args, cwd.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git {:?} failed: {stderr}", args);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+async fn fetch_observed_or_local(
+    data_dir: &Path,
+    agents_dir: &Path,
+) -> Result<(BTreeMap<String, ObservedHost>, bool)> {
+    match ipc::send_request(data_dir, &IpcRequest::Status).await {
+        Ok(IpcResponse::Status { observed, .. }) => Ok((observed, true)),
+        Ok(IpcResponse::Error { message }) => {
+            bail!("daemon status error: {message}");
+        }
+        Ok(other) => {
+            bail!("unexpected IPC response from daemon: {other:?}");
+        }
+        Err(_) => {
+            let local_host = resolve_local_host_name(agents_dir);
+            let obs = probe_observed_local(agents_dir, &local_host).await?;
+            let mut map = BTreeMap::new();
+            map.insert(local_host, obs);
+            Ok((map, false))
+        }
+    }
+}
+
+fn ordered_observed_keys(
+    observed: &BTreeMap<String, ObservedHost>,
+    cfg: Option<&FleetConfig>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(cfg) = cfg {
+        for h in &cfg.host_order {
+            if observed.contains_key(h) {
+                keys.push(h.clone());
+            }
+        }
+    }
+    for h in observed.keys() {
+        if !keys.contains(h) {
+            keys.push(h.clone());
+        }
+    }
+    keys
+}
+
+fn format_age(updated_at_ms: i64, now: i64, from_daemon: bool) -> String {
+    if !from_daemon {
+        return "local".to_string();
+    }
+    let delta_secs = ((now - updated_at_ms).max(0)) / 1000;
+    if delta_secs < 60 {
+        format!("{delta_secs}s")
+    } else if delta_secs < 3600 {
+        format!("{}m", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h", delta_secs / 3600)
+    } else {
+        format!("{}d", delta_secs / 86_400)
+    }
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() && cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+    }
+
+    let format_row = |cells: &[String]| -> String {
+        let mut line = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            if i + 1 == cells.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(&format!("{cell:<width$}", width = widths[i]));
+            }
+        }
+        line
+    };
+
+    let header_cells: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
+    println!("{}", format_row(&header_cells));
+    for row in rows {
+        println!("{}", format_row(row));
+    }
+}
+
+async fn cmd_init(data_dir: PathBuf, local: bool) -> Result<()> {
+    let node = if local {
+        MeshNode::start_local(data_dir).await?
+    } else {
+        MeshNode::start(data_dir).await?
+    };
+    let ticket = node.init_fleet().await?;
+    node.shutdown().await?;
+    println!("{ticket}");
+    Ok(())
+}
+
+async fn cmd_join(ticket: String, data_dir: PathBuf, local: bool) -> Result<()> {
+    let node = if local {
+        MeshNode::start_local(data_dir.clone()).await?
+    } else {
+        MeshNode::start(data_dir.clone()).await?
+    };
+    node.join_fleet(&ticket).await?;
+    let node_id = node.node_id();
+    node.shutdown().await?;
+    println!(
+        "Joined fleet mesh (node_id={node_id}, data_dir={})",
+        data_dir.display()
+    );
+    Ok(())
+}
+
+async fn cmd_invite(data_dir: PathBuf) -> Result<()> {
+    if let Ok(IpcResponse::Invite { ticket }) =
+        ipc::send_request(&data_dir, &IpcRequest::Invite).await
+    {
+        println!("{ticket}");
+        return Ok(());
+    }
+
+    let meta = FleetDocMeta::load(&data_dir)?.ok_or_else(|| {
+        anyhow!(
+            "no fleet doc found in {}; run `fleet init` or `fleet join <ticket>` first",
+            data_dir.display()
+        )
+    })?;
+    let ticket = meta
+        .ticket
+        .ok_or_else(|| anyhow!("no saved ticket in fleet_doc.json; start `fleet daemon`"))?;
+    println!("{ticket}");
+    Ok(())
+}
+
+async fn cmd_emit_push(
+    cwd: PathBuf,
+    repo: Option<String>,
+    branch: Option<String>,
+    sha: Option<String>,
+    data_dir: PathBuf,
+    agents_dir: PathBuf,
+) -> Result<()> {
+    let resolved_repo = match repo {
+        Some(r) if !r.trim().is_empty() => {
+            let norm = normalize_repo(&r);
+            if norm.is_empty() {
+                r.trim().to_ascii_lowercase()
+            } else {
+                norm
+            }
+        }
+        _ => {
+            let origin = run_git_capture(&cwd, &["remote", "get-url", "origin"])?;
+            let norm = normalize_repo(&origin);
+            if norm.is_empty() { origin } else { norm }
+        }
+    };
+
+    let resolved_branch = match branch {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => run_git_capture(&cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .unwrap_or_else(|_| "HEAD".to_string()),
+    };
+
+    let resolved_sha = match sha {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => run_git_capture(&cwd, &["rev-parse", "--short", "HEAD"])?,
+    };
+
+    let pushed_by = resolve_local_host_name(&agents_dir);
+    let req = IpcRequest::EmitPush {
+        repo: resolved_repo,
+        branch: resolved_branch,
+        sha: resolved_sha,
+        pushed_by,
+    };
+
+    match ipc::send_request(&data_dir, &req).await? {
+        IpcResponse::Ok { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected IPC response: {other:?}"),
+    }
+}
+
+async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Result<()> {
+    let (observed, from_daemon) = fetch_observed_or_local(&data_dir, &agents_dir).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&observed)?);
+        return Ok(());
+    }
+
+    let cfg = FleetConfig::load(agents_dir.join("fleet.json")).ok();
+    let order = ordered_observed_keys(&observed, cfg.as_ref());
+    let now = now_ms();
+
+    let headers = [
+        "HOST", "REV", "PASEO", "PI", "AGY", "CLAUDE", "MOTE", "DEADBOLT", "DRIFT", "AGE",
+    ];
+    let mut rows = Vec::with_capacity(order.len());
+    for host in order {
+        let Some(obs) = observed.get(&host) else {
+            continue;
+        };
+        let get_v = |k: &str| -> String {
+            obs.versions
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| "-".to_string())
+        };
+        let deadbolt = obs
+            .services
+            .get("deadbolt")
+            .cloned()
+            .or_else(|| obs.versions.get("deadbolt").cloned())
+            .unwrap_or_else(|| "-".to_string());
+        let drift = if obs.drift.is_empty() {
+            "ok".to_string()
+        } else {
+            obs.drift.join(",")
+        };
+        let age = format_age(obs.updated_at_ms, now, from_daemon);
+
+        rows.push(vec![
+            host,
+            obs.agents_rev.clone(),
+            get_v("paseo"),
+            get_v("pi"),
+            get_v("agy"),
+            get_v("claude"),
+            get_v("mote"),
+            deadbolt,
+            drift,
+            age,
+        ]);
+    }
+
+    print_table(&headers, &rows);
+    Ok(())
+}
+
+async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
+    let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
+        .with_context(|| format!("load {}/fleet.json", agents_dir.display()))?;
+    let pinned = cfg.pinned_versions();
+    let (observed, from_daemon) = fetch_observed_or_local(&data_dir, &agents_dir).await?;
+    let order = ordered_observed_keys(&observed, Some(&cfg));
+
+    if !from_daemon {
+        eprintln!("note: fleet daemon not running; checking local host only");
+    }
+
+    let mut total_issues = 0usize;
+    for host_name in order {
+        let Some(obs) = observed.get(&host_name) else {
+            continue;
+        };
+        let mut issues = Vec::new();
+
+        for d in &obs.drift {
+            issues.push(format!("drift: {d}"));
+        }
+
+        if let Some(host_cfg) = cfg.hosts.get(&host_name) {
+            for (harness, want) in &cfg.versions.harnesses {
+                if !host_cfg.has_harness(harness) {
+                    continue;
+                }
+                match obs.versions.get(harness) {
+                    Some(got) if got == want => {}
+                    Some(got) => issues.push(format!("{harness}: got {got}, want {want}")),
+                    None => issues.push(format!("{harness}: missing (want {want})")),
+                }
+            }
+            for (tool, want) in &cfg.versions.tools {
+                if let Some(got) = obs.versions.get(tool)
+                    && got != want
+                {
+                    issues.push(format!("{tool}: got {got}, want {want}"));
+                }
+            }
+            for (harness, status) in &obs.auth {
+                if host_cfg.has_harness(harness) && status == "no" {
+                    issues.push(format!("auth.{harness}: not logged in"));
+                }
+            }
+        } else {
+            for (tool, want) in &pinned {
+                if let Some(got) = obs.versions.get(tool)
+                    && got != want
+                {
+                    issues.push(format!("{tool}: got {got}, want {want}"));
+                }
+            }
+        }
+
+        if issues.is_empty() {
+            println!("{host_name}: OK");
+        } else {
+            total_issues += issues.len();
+            println!("{host_name}: {} issue(s)", issues.len());
+            for issue in issues {
+                println!("  - {issue}");
+            }
+        }
+    }
+
+    Ok(total_issues == 0)
+}
+
+fn cmd_validate(agents_dir: PathBuf) -> Result<bool> {
+    let fleet_path = agents_dir.join("fleet.json");
+    let cfg = FleetConfig::load(&fleet_path)
+        .with_context(|| format!("load {}", fleet_path.display()))?;
+    let mut errors = cfg.validate();
+
+    let secrets_path = agents_dir.join("secrets.json");
+    let secrets_summary = if secrets_path.exists() {
+        let scfg = SecretsConfig::load(&secrets_path)
+            .with_context(|| format!("load {}", secrets_path.display()))?;
+        for (vname, vault) in &scfg.vaults {
+            for h in &vault.hosts {
+                if !cfg.hosts.contains_key(h) {
+                    errors.push(format!("secrets.vaults.{vname}.hosts: unknown host '{h}'"));
+                }
+            }
+        }
+        for (iname, item) in &scfg.items {
+            if !scfg.vaults.contains_key(&item.vault) {
+                errors.push(format!(
+                    "secrets.items.{iname}.vault: unknown vault '{}'",
+                    item.vault
+                ));
+            }
+        }
+        format!(
+            " + secrets.json ({} vaults, {} items)",
+            scfg.vaults.len(),
+            scfg.items.len()
+        )
+    } else {
+        String::new()
+    };
+
+    if errors.is_empty() {
+        println!(
+            "OK: fleet.json ({} hosts, {} projects, {} profiles){secrets_summary}",
+            cfg.hosts.len(),
+            cfg.projects.len(),
+            cfg.profiles.len()
+        );
+        Ok(true)
+    } else {
+        eprintln!("Validation failed with {} error(s):", errors.len());
+        for err in &errors {
+            eprintln!("  - {err}");
+        }
+        Ok(false)
+    }
+}
+
+fn cmd_projects_pull(
+    name: Option<String>,
+    cwd: Option<PathBuf>,
+    dry_run: bool,
+    agents_dir: PathBuf,
+) -> Result<()> {
+    let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
+        .with_context(|| format!("load {}/fleet.json", agents_dir.display()))?;
+    let (local_name, host) = cfg.resolve_local_host("", &agents_dir)?;
+
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(proj_name) = name {
+        let proj = cfg
+            .projects
+            .get(&proj_name)
+            .ok_or_else(|| anyhow!("unknown project '{proj_name}' in fleet.json"))?;
+        let dest = PathBuf::from(expected_project_dest(&proj_name, proj, &host));
+        targets.push((proj_name, dest));
+    } else if let Some(dir) = cwd {
+        let canon = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
+        let order: Vec<&str> = if !cfg.project_order.is_empty() {
+            cfg.project_order.iter().map(String::as_str).collect()
+        } else {
+            cfg.projects.keys().map(String::as_str).collect()
+        };
+        for pname in order {
+            let Some(proj) = cfg.projects.get(pname) else {
+                continue;
+            };
+            if !cfg.project_hosts(proj).iter().any(|h| h == &local_name) {
+                continue;
+            }
+            let dest = PathBuf::from(expected_project_dest(pname, proj, &host));
+            let dest_canon = std::fs::canonicalize(&dest).unwrap_or(dest.clone());
+            if dest_canon == canon {
+                targets.push((pname.to_string(), dest));
+                break;
+            }
+        }
+        if targets.is_empty() {
+            let label = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cwd")
+                .to_string();
+            targets.push((label, dir));
+        }
+    } else {
+        let order: Vec<&str> = if !cfg.project_order.is_empty() {
+            cfg.project_order.iter().map(String::as_str).collect()
+        } else {
+            cfg.projects.keys().map(String::as_str).collect()
+        };
+        for pname in order {
+            let Some(proj) = cfg.projects.get(pname) else {
+                continue;
+            };
+            if !cfg.project_hosts(proj).iter().any(|h| h == &local_name) {
+                continue;
+            }
+            let dest = PathBuf::from(expected_project_dest(pname, proj, &host));
+            targets.push((pname.to_string(), dest));
+        }
+    }
+
+    for (pname, dest) in targets {
+        let outcome = pull_repo_ff_only(&dest, dry_run);
+        let status = match outcome {
+            PullOutcome::Updated { before, after } => format!("updated {before} -> {after}"),
+            PullOutcome::UpToDate => {
+                if dry_run {
+                    "ok (dry-run)".to_string()
+                } else {
+                    "up-to-date".to_string()
+                }
+            }
+            PullOutcome::Dirty => "skipped (dirty)".to_string(),
+            PullOutcome::NonDefaultBranch(b) => format!("skipped (branch {b})"),
+            PullOutcome::Detached => "skipped (detached HEAD)".to_string(),
+            PullOutcome::Missing => "missing".to_string(),
+            PullOutcome::Diverged(msg) => format!("diverged: {msg}"),
+        };
+        println!("{pname:<24} {status}");
+    }
+
+    Ok(())
+}
+
+fn cmd_install_git_shim() -> Result<()> {
+    let bin_dir = Paths::default().local_bin_dir;
+    let status = install_git_shim(&bin_dir)?;
+    let shim_path = bin_dir.join("git");
+    let verb = match status {
+        ShimStatus::Installed => "Installed",
+        ShimStatus::Updated => "Updated",
+        ShimStatus::Unchanged => "Unchanged",
+    };
+    println!("{verb} git shim at {}", shim_path.display());
+    Ok(())
+}
+
+fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("read directory {}", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("read entry in {}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "node_modules" | ".DS_Store") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("stat {}", path.display()))?;
+        if file_type.is_dir() {
+            collect_skill_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("strip prefix {} from {}", root.display(), path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn collect_desired_files(agents_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    for top in ["fleet.json", "SYSTEM.md", "secrets.json"] {
+        let path = agents_dir.join(top);
+        if path.is_file() {
+            files.push((top.to_string(), path));
+        }
+    }
+    let skills_dir = agents_dir.join("skills");
+    if skills_dir.is_dir() {
+        collect_skill_files(agents_dir, &skills_dir, &mut files)?;
+    }
+    Ok(files)
+}
+
+async fn cmd_publish_desired(data_dir: PathBuf, agents_dir: PathBuf) -> Result<()> {
+    let sock = ipc::socket_path(&data_dir);
+    if !sock.exists() {
+        bail!(
+            "fleet daemon is not running (socket {} not found); start it with `fleet daemon` or `fleet service install`",
+            sock.display()
+        );
+    }
+
+    let files = collect_desired_files(&agents_dir)?;
+    let mut published = 0usize;
+    for (rel_path, path) in files {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read desired file {}", path.display()))?;
+        let req = IpcRequest::PublishDesired {
+            rel_path: rel_path.clone(),
+            bytes,
+        };
+        match ipc::send_request(&data_dir, &req).await {
+            Ok(IpcResponse::Ok { .. }) => {
+                published += 1;
+            }
+            Ok(IpcResponse::Error { message }) => {
+                bail!("daemon failed to publish {rel_path}: {message}");
+            }
+            Ok(other) => {
+                bail!("unexpected IPC response while publishing {rel_path}: {other:?}");
+            }
+            Err(err) => {
+                bail!(
+                    "failed to contact fleet daemon at {} while publishing {rel_path}: {err:#}; ensure `fleet daemon` is running",
+                    sock.display()
+                );
+            }
+        }
+    }
+
+    println!("Published {published} desired files to fleet mesh");
+    Ok(())
+}
+
+fn cmd_service(action: ServiceAction, agents_dir: PathBuf) -> Result<()> {
+    match action {
+        ServiceAction::Install { data_dir, host } => {
+            let data_dir = resolve_data_dir(data_dir);
+            install_service(&data_dir, &agents_dir, host.as_deref())?;
+            println!("Installed and started fleet daemon service");
+            Ok(())
+        }
+        ServiceAction::Uninstall => {
+            uninstall_service()?;
+            println!("Uninstalled fleet daemon service");
+            Ok(())
+        }
+        ServiceAction::Status => {
+            let status = service_status()?;
+            println!("{status}");
+            Ok(())
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let agents_dir = resolve_agents_dir(cli.agents_dir);
+
+    let res: Result<bool> = match cli.command {
+        Commands::Daemon {
+            data_dir,
+            host,
+            local,
+        } => run_daemon(resolve_data_dir(data_dir), agents_dir, host, local)
+            .await
+            .map(|()| true),
+        Commands::Init { data_dir, local } => {
+            cmd_init(resolve_data_dir(data_dir), local).await.map(|()| true)
+        }
+        Commands::Join {
+            ticket,
+            data_dir,
+            local,
+        } => cmd_join(ticket, resolve_data_dir(data_dir), local)
+            .await
+            .map(|()| true),
+        Commands::Invite { data_dir } => cmd_invite(resolve_data_dir(data_dir)).await.map(|()| true),
+        Commands::EmitPush {
+            cwd,
+            repo,
+            branch,
+            sha,
+            data_dir,
+        } => cmd_emit_push(
+            cwd,
+            repo,
+            branch,
+            sha,
+            resolve_data_dir(data_dir),
+            agents_dir,
+        )
+        .await
+        .map(|()| true),
+        Commands::Status { json, data_dir } => {
+            cmd_status(json, resolve_data_dir(data_dir), agents_dir)
+                .await
+                .map(|()| true)
+        }
+        Commands::Doctor { data_dir } => {
+            cmd_doctor(resolve_data_dir(data_dir), agents_dir).await
+        }
+        Commands::Validate => cmd_validate(agents_dir),
+        Commands::Projects { action } => match action {
+            ProjectsAction::Status { host } => {
+                let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
+                    .with_context(|| format!("load {}/fleet.json", agents_dir.display()));
+                match cfg.and_then(|c| {
+                    run_projects(&c, &agents_dir, "status", host.as_deref().unwrap_or(""), false)
+                }) {
+                    Ok((headers, rows)) => {
+                        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+                        print_table(&header_refs, &rows);
+                        Ok(true)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            ProjectsAction::Sync { host, dry_run } => {
+                let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
+                    .with_context(|| format!("load {}/fleet.json", agents_dir.display()));
+                match cfg.and_then(|c| {
+                    run_projects(&c, &agents_dir, "sync", host.as_deref().unwrap_or(""), dry_run)
+                }) {
+                    Ok(_) => Ok(true),
+                    Err(err) => Err(err),
+                }
+            }
+            ProjectsAction::Pull {
+                name,
+                cwd,
+                dry_run,
+            } => cmd_projects_pull(name, cwd, dry_run, agents_dir).map(|()| true),
+        },
+        Commands::InstallGitShim => cmd_install_git_shim().map(|()| true),
+        Commands::PublishDesired { data_dir } => {
+            cmd_publish_desired(resolve_data_dir(data_dir), agents_dir)
+                .await
+                .map(|()| true)
+        }
+        Commands::Service { action } => cmd_service(action, agents_dir).map(|()| true),
+        Commands::Ui {
+            host,
+            port,
+            as_host,
+        } => fleet_ui::serve(host, port, as_host, Some(agents_dir))
+            .await
+            .map(|()| true),
+        Commands::Sync {
+            local,
+            as_host,
+            host,
+        } => run_sync(&agents_dir, local, as_host.as_deref(), host.as_deref()),
+        Commands::Secrets { action } => match action {
+            SecretsAction::Validate => secrets::run_validate(&agents_dir),
+            SecretsAction::Status { host } => {
+                match secrets::run_status(&agents_dir, host.as_deref()) {
+                    Ok((ok, rows)) => {
+                        if !rows.is_empty() {
+                            println!();
+                            print_table(&["VAULT", "ITEM", "SOURCE", "FIELDS", "STATUS"], &rows);
+                        }
+                        Ok(ok)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            SecretsAction::Sync {
+                dry_run,
+                vault,
+                item,
+            } => match secrets::run_sync(
+                &agents_dir,
+                dry_run,
+                vault.as_deref(),
+                item.as_deref(),
+            ) {
+                Ok((ok, rows)) => {
+                    if !rows.is_empty() {
+                        print_table(&["VAULT", "ITEM", "KEYS", "SOURCE", "ACTION"], &rows);
+                    }
+                    Ok(ok)
+                }
+                Err(err) => Err(err),
+            },
+            SecretsAction::Hydrate { target, dir } => {
+                secrets::run_hydrate(&agents_dir, &target, dir.as_deref())
+            }
+            SecretsAction::Run { item, cmd } => match secrets::run_exec(&agents_dir, &item, &cmd) {
+                Ok(0) => Ok(true),
+                Ok(code) => std::process::exit(code),
+                Err(err) => Err(err),
+            },
+            SecretsAction::Push { vault, item, file } => {
+                secrets::run_push(&agents_dir, &vault, &item, file.as_deref())
+            }
+        },
+        Commands::Accounts { host } => FleetConfig::load(agents_dir.join("fleet.json"))
+            .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
+            .and_then(|cfg| run_accounts(&cfg, host.as_deref().unwrap_or("")))
+            .map(|rows| {
+                print_table(&["HOST", "ROLE", "PI", "AGY", "CLAUDE"], &rows);
+                true
+            }),
+        Commands::Upgrade {
+            host,
+            only,
+            latest,
+            dry_run,
+        } => FleetConfig::load(agents_dir.join("fleet.json"))
+            .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
+            .and_then(|cfg| {
+                run_upgrade(
+                    &cfg,
+                    &agents_dir,
+                    host.as_deref().unwrap_or(""),
+                    only.as_deref().unwrap_or(""),
+                    latest,
+                    dry_run,
+                )
+            }),
+    };
+
+    match res {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

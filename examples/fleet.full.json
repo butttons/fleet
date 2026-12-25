@@ -1,0 +1,306 @@
+{
+  "$schema": "../schemas/fleet.schema.json",
+  "shell": {
+    "default": "zsh",
+    "framework": "oh-my-zsh",
+    "theme": "robbyrussell",
+    "plugins": ["git", "zsh-autosuggestions", "fzf"],
+    "autoUpdate": false
+  },
+  "skills": {
+    "localOnly": ["local-notes"]
+  },
+  "git": {
+    "user": {
+      "name": "Alice Example",
+      "email": "alice@example.com"
+    },
+    "signing": {
+      "enabled": true,
+      "format": "ssh",
+      "defaultKey": "~/.ssh/id_ed25519.pub",
+      "hostKeys": {
+        "home-server": "~/.ssh/home_server_ed25519.pub",
+        "cloud-vm": "~/.ssh/cloud_vm_ed25519.pub"
+      }
+    },
+    "coAuthor": {
+      "enabled": true,
+      "skipPublic": true,
+      "harnesses": {
+        "claude": {
+          "label": "Claude",
+          "email": "claude@example.com"
+        },
+        "pi": {
+          "label": "Pi",
+          "email": "pi@example.com"
+        },
+        "agy": {
+          "label": "Antigravity",
+          "email": "agy@example.com"
+        }
+      }
+    }
+  },
+  "tools": {
+    "acme-cli": {
+      "description": "Structured TOML config with per-host override and Deadbolt secret template",
+      "hosts": "all",
+      "files": [
+        {
+          "target": "~/.config/acme-cli/config.toml",
+          "format": "toml-merge",
+          "mode": "0600",
+          "content": {
+            "telemetry": false,
+            "endpoint": "https://api.example.com",
+            "api_token": "{{ deadbolt://personal/acme-cli/api_token }}"
+          },
+          "hostOverrides": {
+            "cloud-vm": {
+              "telemetry": true
+            }
+          }
+        }
+      ]
+    },
+    "dev-hosts": {
+      "description": "JSON config deployed to local and remote dev boxes",
+      "hosts": ["laptop", "home-server"],
+      "files": [
+        {
+          "target": "~/.config/dev-hosts/hosts.json",
+          "format": "json",
+          "content": [
+            { "name": "home-server", "role": "builder" },
+            { "name": "cloud-vm", "role": "runner" }
+          ]
+        }
+      ]
+    },
+    "ssh-defaults": {
+      "description": "Managed file copied from ~/.agents/tools/",
+      "hosts": "all",
+      "files": [
+        {
+          "target": "~/.config/ssh-defaults/config",
+          "format": "file",
+          "mode": "0600",
+          "source": "tools/ssh-defaults/config"
+        }
+      ]
+    }
+  },
+  "versions": {
+    "harnesses": {
+      "claude": "2.1.0",
+      "pi": "1.0.0",
+      "agy": "1.5.0",
+      "codex": "0.10.0",
+      "paseo": "0.22.0"
+    },
+    "tools": {
+      "gh": "2.65.0",
+      "node": "22.14.0",
+      "rustc": "1.85.0",
+      "go": "1.24.0",
+      "pnpm": "10.0.0",
+      "deadbolt": "0.1.0"
+    },
+    "toolsByOs": {
+      "darwin": {
+        "homebrew": "4.4.0"
+      },
+      "linux": {
+        "tmux": "3.4"
+      }
+    }
+  },
+  "harness": {
+    "claude": {
+      "instructionsTarget": "~/.claude/CLAUDE.md",
+      "skillsTarget": "~/.claude/skills",
+      "agentsTarget": "~/.claude/agents",
+      "mcpTarget": "~/.claude.json",
+      "settingsTarget": "~/.claude/settings.json",
+      "settings": {
+        "permissions": {
+          "allow": ["Bash(git status)", "Bash(cargo test *)"]
+        }
+      },
+      "hooks": {
+        "SessionStart": []
+      }
+    },
+    "pi": {
+      "instructionsTarget": "~/.pi/agent/AGENTS.md",
+      "mcpTarget": "~/.pi/agent/mcp.json",
+      "settingsTarget": "~/.pi/agent/settings.json",
+      "defaultProvider": "anthropic",
+      "defaultModel": "claude-sonnet-4-5",
+      "defaultThinkingLevel": "medium",
+      "enabledModels": ["anthropic/claude-sonnet-4-5", "anthropic/claude-opus-4"],
+      "piKit": {
+        "source": "~/.agents/tools/pi-kit",
+        "disabledExtensions": []
+      }
+    },
+    "agy": {
+      "instructionsTarget": "~/.gemini/GEMINI.md",
+      "mcpTarget": "~/.gemini/antigravity/mcp_config.json",
+      "hooksTarget": "~/.gemini/hooks.json",
+      "hooks": {
+        "PreToolUse": []
+      },
+      "plugins": []
+    },
+    "codex": {
+      "instructionsTarget": "~/.codex/AGENTS.md"
+    },
+    "paseo": {
+      "configTarget": "~/.paseo/config.json",
+      "pluginKit": {
+        "project": "paseo-plugins",
+        "pluginsDir": "~/.paseo/plugins",
+        "plugins": ["notify", "status-badge"]
+      }
+    }
+  },
+  "profiles": {
+    "orchestrator": {
+      "name": "Orchestrator",
+      "provider": "anthropic",
+      "model": "claude-opus-4",
+      "mode": "plan",
+      "thinking": "high",
+      "notes": "Plans work and delegates multi-file edits to workers.",
+      "paseo": {
+        "id": "orchestrator",
+        "icon": "compass",
+        "color": "#3b82f6"
+      }
+    },
+    "worker": {
+      "name": "Worker",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "thinking": "medium",
+      "notes": "General-purpose coding and test worker.",
+      "paseo": {
+        "id": "worker",
+        "icon": "wrench",
+        "color": "#10b981"
+      }
+    }
+  },
+  "secrets": {},
+  "accounts": {
+    "gh-alice": {
+      "service": "github",
+      "identity": "alice",
+      "host": "github.com"
+    },
+    "claude-alice": {
+      "service": "claude",
+      "identity": "alice@example.com",
+      "plan": "pro"
+    },
+    "agy-alice": {
+      "service": "antigravity",
+      "identity": "alice@example.com"
+    }
+  },
+  "hosts": {
+    "laptop": {
+      "ssh": null,
+      "role": "cockpit",
+      "aliases": ["laptop-local"],
+      "icon": "macbook",
+      "workDir": "~/code",
+      "harnesses": ["claude", "pi", "agy", "codex", "paseo"],
+      "profiles": ["orchestrator", "worker"],
+      "paseo": {
+        "serverId": "srv_laptop_example",
+        "peers": ["home-server", "cloud-vm"]
+      },
+      "accounts": {
+        "gh": "gh-alice",
+        "claude": "claude-alice",
+        "agy": "agy-alice"
+      },
+      "secrets": {}
+    },
+    "home-server": {
+      "ssh": "home-server",
+      "role": "builder",
+      "aliases": ["builder-01"],
+      "icon": "server",
+      "workDir": "/home/alice/code",
+      "harnesses": ["claude", "pi", "paseo"],
+      "profiles": ["worker"],
+      "paseo": {
+        "serverId": "srv_home_example",
+        "peers": ["laptop", "cloud-vm"]
+      },
+      "accounts": {
+        "gh": "gh-alice",
+        "claude": "claude-alice"
+      },
+      "secrets": {}
+    },
+    "cloud-vm": {
+      "ssh": "cloud-vm",
+      "role": "remote runner",
+      "icon": "cloud",
+      "workDir": "/home/alice/workspace",
+      "harnesses": ["pi", "paseo"],
+      "profiles": ["worker"],
+      "paseo": {
+        "serverId": "srv_cloud_example",
+        "peers": ["laptop", "home-server"]
+      },
+      "accounts": {
+        "gh": "gh-alice"
+      },
+      "secrets": {}
+    }
+  },
+  "projectGroups": {
+    "all": ["laptop", "home-server", "cloud-vm"],
+    "workstations": ["laptop", "home-server"]
+  },
+  "projects": {
+    "web-app": {
+      "repo": "acme/web-app",
+      "group": "all",
+      "role": "main",
+      "visibility": "private",
+      "notes": "Primary web application",
+      "hostPaths": {
+        "laptop": "apps/web-app",
+        "home-server": "apps/web-app"
+      }
+    },
+    "cli-tool": {
+      "repo": "acme/cli-tool",
+      "group": "workstations",
+      "extraHosts": ["cloud-vm"],
+      "role": "main",
+      "visibility": "public"
+    },
+    "paseo-plugins": {
+      "repo": "acme/paseo-plugins",
+      "group": "all",
+      "role": "main",
+      "visibility": "public",
+      "instances": {
+        "staging": {
+          "host": "cloud-vm",
+          "path": "/home/alice/workspace/paseo-plugins",
+          "domain": "staging.example.com"
+        }
+      }
+    }
+  }
+}
