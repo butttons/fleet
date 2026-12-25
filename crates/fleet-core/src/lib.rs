@@ -1,11 +1,15 @@
+pub mod doctor;
 pub mod manifest;
 pub mod types;
 
+pub use doctor::{
+    DEFAULT_UPGRADE_TOOLS, DoctorHostState, DoctorShellState, evaluate_doctor, is_upgrade_tool,
+};
 pub use manifest::{
-    Account, FleetConfig, GitCoAuthorConfig, GitCoAuthorHarness, GitConfig, GitSigningConfig,
-    GitUserConfig, Host, HostPaseoMeta, HostSecretRef, KeyMeta, PaseoAdapter, Paths, Profile,
-    Project, ProjectInstance, SecretItem, SecretSpec, SecretsConfig, SkillsConfig, ToolConfig,
-    ToolFile, Vault, VersionsConfig, expected_project_dest, matches_host_scope, normalize_repo,
+    Account, FleetConfig, GitConfig, GitSigningConfig, GitUserConfig, Host, HostPaseoMeta,
+    HostSecretRef, KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
+    SecretSpec, SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, Vault,
+    VersionsConfig, expected_project_dest, matches_host_scope, normalize_repo,
 };
 pub use types::{
     McpServerStatus, McpStatus, ObservedHost, ObservedPlugin, ObservedProject, RepoSignal,
@@ -331,7 +335,14 @@ mod tests {
             normalize_repo("  ssh://git@github.int.exe.xyz/Org-A/toolkit.git  "),
             "org-a/toolkit"
         );
-        assert_eq!(normalize_repo("https://gitlab.com/org/repo.git"), "");
+        assert_eq!(
+            normalize_repo("https://gitlab.com/org/repo.git"),
+            "org/repo"
+        );
+        assert_eq!(
+            normalize_repo("git@git.acme.internal:platform/sub/service.git"),
+            "platform/sub/service"
+        );
         assert_eq!(normalize_repo(""), "");
     }
 
@@ -381,7 +392,9 @@ mod tests {
 
         let obs = ObservedHost {
             host: "host-c".into(),
+            os: Some("linux".into()),
             agents_rev: "deadbeef".into(),
+            shell: None,
             versions,
             auth,
             services,
@@ -470,12 +483,6 @@ mod tests {
                         "node-a": "~/.ssh/a.pub",
                         "ghost": "~/.ssh/ghost.pub"
                     }
-                },
-                "coAuthor": {
-                    "enabled": true,
-                    "harnesses": {
-                        "agy": { "label": "agy", "email": "agy@example.com" }
-                    }
                 }
             }
         });
@@ -510,5 +517,196 @@ mod tests {
                 "expected {name} to have 0 validation errors, got: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn zero_hardcoding_synthetic_manifest_and_doctor() {
+        let dir = make_temp_dir("zero-hardcoding");
+        let fleet_path = dir.join("fleet.json");
+        let secrets_path = dir.join("secrets.json");
+
+        let fleet_json = serde_json::json!({
+            "shell": {
+                "default": "zsh",
+                "framework": "oh-my-zsh",
+                "theme": "minimal",
+                "plugins": ["git"]
+            },
+            "versions": {
+                "ades": { "acme-hub": "1.2.3" },
+                "harnesses": { "acme-agent": "2.4.0" },
+                "tools": { "acme-lint": "0.9.1" },
+                "toolchains": { "zig": "0.14.0" },
+                "toolsByOs": {
+                    "darwin": { "brew": "4.4.0" },
+                    "linux": { "systemd": "255" }
+                },
+                "versionArgs": {
+                    "acme-lint": ["-v"]
+                }
+            },
+            "harness": {
+                "acme-hub": { "label": "Acme Hub" },
+                "acme-agent": {
+                    "label": "Acme Agent",
+                    "instructionsTarget": "~/.acme-agent/INSTRUCTIONS.md",
+                    "mcpTarget": "~/.acme-agent/mcp.json"
+                }
+            },
+            "tools": {
+                "acme-lint": {
+                    "hosts": ["stage-a"],
+                    "files": [
+                        {
+                            "target": "~/.config/acme-lint/config.json",
+                            "format": "json",
+                            "content": { "strict": true }
+                        }
+                    ]
+                }
+            },
+            "accounts": {
+                "acme-ops": {
+                    "service": "acme-cloud",
+                    "identity": "ops@acme.example",
+                    "plan": "team"
+                }
+            },
+            "hosts": {
+                "stage-a": {
+                    "ssh": null,
+                    "role": "cockpit",
+                    "icon": "custom-rack",
+                    "workDir": "/srv/staging",
+                    "harnesses": ["acme-hub", "acme-agent"],
+                    "profiles": [],
+                    "accounts": { "acme-agent": "acme-ops" }
+                },
+                "stage-b": {
+                    "ssh": "stage-b",
+                    "role": "worker",
+                    "workDir": "/srv/staging",
+                    "harnesses": ["acme-agent"],
+                    "profiles": [],
+                    "accounts": {}
+                }
+            },
+            "projectGroups": {
+                "staging": ["stage-a", "stage-b"]
+            },
+            "projects": {
+                "acme-api": {
+                    "repo": "https://git.acme.example/platform/acme-api.git",
+                    "group": "staging",
+                    "role": "main",
+                    "visibility": "private"
+                }
+            }
+        });
+        fs::write(
+            &fleet_path,
+            serde_json::to_string_pretty(&fleet_json).unwrap(),
+        )
+        .unwrap();
+
+        let secrets_json = serde_json::json!({
+            "vaults": {
+                "ops": {
+                    "vaultId": "v_ops",
+                    "hosts": ["stage-a", "stage-b"],
+                    "description": "Operations vault"
+                }
+            },
+            "items": {
+                "acme-api": {
+                    "vault": "ops",
+                    "mode": "env",
+                    "description": "API keys",
+                    "howToObtain": "Ops admin",
+                    "opSource": {},
+                    "keys": ["ACME_TOKEN"]
+                }
+            }
+        });
+        fs::write(
+            &secrets_path,
+            serde_json::to_string_pretty(&secrets_json).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = FleetConfig::load(&fleet_path).unwrap();
+        let scfg = SecretsConfig::load(&secrets_path).unwrap();
+        assert!(cfg.validate().is_empty());
+        assert!(scfg.vaults.contains_key("ops"));
+
+        let darwin_targets = cfg.all_probe_targets("darwin");
+        assert!(darwin_targets.contains(&("acme-hub".into(), vec!["--version".into()])));
+        assert!(darwin_targets.contains(&("acme-agent".into(), vec!["--version".into()])));
+        assert!(darwin_targets.contains(&("acme-lint".into(), vec!["-v".into()])));
+        assert!(darwin_targets.contains(&("zig".into(), vec!["--version".into()])));
+        assert!(darwin_targets.contains(&("brew".into(), vec!["--version".into()])));
+        assert!(!darwin_targets.iter().any(|(k, _)| k == "systemd"));
+
+        let mut states = BTreeMap::new();
+        states.insert(
+            "stage-a".into(),
+            DoctorHostState {
+                error: None,
+                os: Some("darwin".into()),
+                agents_rev: "aaa1111".into(),
+                versions: BTreeMap::from([
+                    ("acme-hub".into(), "1.2.3".into()),
+                    ("acme-agent".into(), "2.4.0".into()),
+                    ("acme-lint".into(), "0.9.1".into()),
+                    ("zig".into(), "0.14.0".into()),
+                    ("brew".into(), "4.4.0".into()),
+                ]),
+                auth: BTreeMap::from([("acme-agent".into(), "ok".into())]),
+                services: BTreeMap::new(),
+                tools: BTreeMap::from([(
+                    "acme-lint".into(),
+                    ToolProbeStatus {
+                        status: "ok".into(),
+                        detail: None,
+                    },
+                )]),
+                drift: vec![],
+                shell: Some(DoctorShellState {
+                    default: Some("zsh".into()),
+                    version: Some("5.9".into()),
+                    theme: Some("minimal".into()),
+                    plugins: vec!["git".into()],
+                }),
+            },
+        );
+        states.insert(
+            "stage-b".into(),
+            DoctorHostState {
+                error: None,
+                os: Some("linux".into()),
+                agents_rev: "aaa1111".into(),
+                versions: BTreeMap::from([
+                    ("acme-agent".into(), "2.4.0".into()),
+                    ("zig".into(), "0.14.0".into()),
+                    ("systemd".into(), "255".into()),
+                ]),
+                auth: BTreeMap::new(),
+                services: BTreeMap::new(),
+                tools: BTreeMap::new(),
+                drift: vec![],
+                shell: Some(DoctorShellState {
+                    default: Some("bash".into()),
+                    version: Some("5.2".into()),
+                    theme: None,
+                    plugins: vec![],
+                }),
+            },
+        );
+
+        let alerts = evaluate_doctor(&cfg, &states, Some("aaa1111"), None);
+        // Only bash != zsh should fire on stage-b; theme/plugins must NOT fire when login shell != zsh.
+        assert_eq!(alerts, vec!["[stage-b] shell bash != configured zsh"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

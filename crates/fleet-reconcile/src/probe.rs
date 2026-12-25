@@ -77,6 +77,7 @@ pub struct ToolProbeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProbeResult {
     pub host_name: String,
+    pub os: String,
     pub agents_rev: String,
     pub shell: ShellStatus,
     pub versions: BTreeMap<String, Option<String>>,
@@ -297,16 +298,24 @@ fn probe_agy_auth(home: &Path, path_env: &str) -> String {
 }
 
 fn probe_pi_auth(home: &Path) -> String {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let auth_file = home.join(".pi/agent/auth.json");
     if let Ok(raw) = fs::read_to_string(&auth_file)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.get("opencode-go").is_some()
+        && let Some(obj) = val.as_object()
     {
-        parts.push("opencode-go");
+        let mut keys: Vec<&String> = obj
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        for k in keys {
+            parts.push(k.clone());
+        }
     }
     if home.join(".pi/agent/exe-dev-llm-integration.json").exists() {
-        parts.push("exe-gw");
+        parts.push("exe-gw".to_string());
     }
     if parts.is_empty() {
         "no".to_string()
@@ -371,16 +380,31 @@ fn load_mcp_servers(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Probe MCP server transport, binary availability, and live status across pi/agy/claude in parallel.
+/// Probe MCP server transport, binary availability, and live status across all harnesses
+/// declaring `mcpTarget` in `fleet.json`.
 /// Never records or prints secret values, env vars, headers, or command args.
 pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
     let canonical = load_mcp_servers(&agents_dir.join("mcp.json"));
-    let pi_cfg = load_mcp_servers(&home.join(".pi/agent/mcp.json"));
-    let agy_cfg = load_mcp_servers(&home.join(".gemini/config/mcp_config.json"));
-    let claude_cfg = load_mcp_servers(&home.join(".claude.json"));
+
+    let mut harness_cfgs: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    if let Ok(cfg) = fleet_core::FleetConfig::load(agents_dir.join("fleet.json")) {
+        for (hname, hval) in &cfg.harness {
+            if let Some(target) = hval
+                .get("mcpTarget")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let path = expand_home_path(target, home);
+                harness_cfgs.insert(hname.clone(), load_mcp_servers(&path));
+            }
+        }
+    }
 
     let mut all_names = BTreeSet::new();
-    for map in [&canonical, &pi_cfg, &agy_cfg, &claude_cfg] {
+    for k in canonical.keys() {
+        all_names.insert(k.clone());
+    }
+    for map in harness_cfgs.values() {
         for k in map.keys() {
             all_names.insert(k.clone());
         }
@@ -390,9 +414,7 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
     for name in &all_names {
         let spec = canonical
             .get(name)
-            .or_else(|| pi_cfg.get(name))
-            .or_else(|| agy_cfg.get(name))
-            .or_else(|| claude_cfg.get(name))
+            .or_else(|| harness_cfgs.values().find_map(|m| m.get(name)))
             .and_then(Value::as_object);
 
         let is_http = spec.is_some_and(|s| {
@@ -422,14 +444,10 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
         };
 
         let mut harnesses = BTreeMap::new();
-        if pi_cfg.contains_key(name) {
-            harnesses.insert("pi".to_string(), "enabled".to_string());
-        }
-        if agy_cfg.contains_key(name) {
-            harnesses.insert("agy".to_string(), "enabled".to_string());
-        }
-        if claude_cfg.contains_key(name) {
-            harnesses.insert("claude".to_string(), "enabled".to_string());
+        for (hname, hmap) in &harness_cfgs {
+            if hmap.contains_key(name) {
+                harnesses.insert(hname.clone(), "enabled".to_string());
+            }
         }
 
         servers.insert(
@@ -442,9 +460,9 @@ pub fn probe_mcp(home: &Path, agents_dir: &Path, path_env: &str) -> McpStatus {
         );
     }
 
-    let pi_has = !pi_cfg.is_empty();
-    let agy_has = !agy_cfg.is_empty();
-    let claude_has = !claude_cfg.is_empty();
+    let pi_has = harness_cfgs.get("pi").is_some_and(|m| !m.is_empty());
+    let agy_has = harness_cfgs.get("agy").is_some_and(|m| !m.is_empty());
+    let claude_has = harness_cfgs.get("claude").is_some_and(|m| !m.is_empty());
 
     let (pi_updates, agy_updates, claude_updates) = thread::scope(|s| {
         let h_pi = s.spawn(|| {
@@ -695,10 +713,14 @@ fn toml_has_key(raw: &str, key: &str) -> bool {
     false
 }
 
-/// Probe every tool declared in `agents_dir/fleet.json` (`tools` section).
-/// Checks existence, octal mode, sha256 for `file`, non-empty valid JSON for `json`/`json-merge`,
-/// and required top-level keys for `toml`/`toml-merge`. Never prints secret values.
-pub fn probe_tools(home: &Path, agents_dir: &Path) -> BTreeMap<String, ToolProbeStatus> {
+/// Probe every host-scoped tool declared in `agents_dir/fleet.json` (`tools` section).
+/// Filters by `fleet_core::matches_host_scope` at both tool and file level so host-scoped
+/// tools never report `missing` on other hosts. Never prints secret values.
+pub fn probe_tools(
+    home: &Path,
+    agents_dir: &Path,
+    host_name: &str,
+) -> BTreeMap<String, ToolProbeStatus> {
     let mut out = BTreeMap::new();
     let fj_path = agents_dir.join("fleet.json");
     let Ok(fj_raw) = fs::read_to_string(&fj_path) else {
@@ -712,6 +734,9 @@ pub fn probe_tools(home: &Path, agents_dir: &Path) -> BTreeMap<String, ToolProbe
     };
 
     for (name, spec) in tools {
+        if !fleet_core::matches_host_scope(spec.get("hosts"), host_name) {
+            continue;
+        }
         let files = spec
             .get("files")
             .and_then(Value::as_array)
@@ -722,6 +747,12 @@ pub fn probe_tools(home: &Path, agents_dir: &Path) -> BTreeMap<String, ToolProbe
         let mut detail: Option<String> = None;
 
         for f in files {
+            if let Some(file_hosts) = f.get("hosts")
+                && !file_hosts.is_null()
+                && !fleet_core::matches_host_scope(Some(file_hosts), host_name)
+            {
+                continue;
+            }
             let target_raw = f.get("target").and_then(Value::as_str).unwrap_or("");
             let target = expand_home_path(target_raw, home);
             if !target.exists() {
@@ -933,7 +964,9 @@ fn probe_shell(home: &Path, path_env: &str) -> ShellStatus {
     let mut theme = None;
     let mut plugins = Vec::new();
     let zshrc = home.join(".zshrc");
-    if let Ok(content) = fs::read_to_string(&zshrc) {
+    if login_shell.as_deref() == Some("zsh")
+        && let Ok(content) = fs::read_to_string(&zshrc)
+    {
         let mut in_plugins = false;
         let mut plugin_buf = Vec::new();
         for raw in content.lines() {
@@ -1047,57 +1080,68 @@ fn probe_deadbolt(path_env: &str) -> DeadboltStatus {
     }
 }
 
-fn check_drift(home: &Path, agents_dir: &Path) -> Vec<String> {
+fn check_drift(home: &Path, agents_dir: &Path, host_name: &str) -> Vec<String> {
     let mut issues = Vec::new();
+    let cfg = fleet_core::FleetConfig::load(agents_dir.join("fleet.json")).ok();
+    let host_cfg = cfg.as_ref().and_then(|c| c.hosts.get(host_name));
+
     let canonical = agents_dir.join("SYSTEM.md");
     if !canonical.exists() {
         issues.push("missing SYSTEM.md".to_string());
-    } else {
-        let targets = [
-            home.join(".gemini/GEMINI.md"),
-            home.join(".claude/CLAUDE.md"),
-            home.join(".codex/AGENTS.md"),
-            home.join(".pi/agent/AGENTS.md"),
-        ];
-        for t in targets {
-            let ok = fs::symlink_metadata(&t)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-                && fs::read_link(&t).ok().as_deref() == Some(canonical.as_path());
-            if !ok && let Some(name) = t.file_name().and_then(|n| n.to_str()) {
-                issues.push(format!("link:{name}"));
+    } else if let Some(ref c) = cfg {
+        for (hname, hval) in &c.harness {
+            if let Some(h) = host_cfg
+                && !h.has_harness(hname)
+            {
+                continue;
+            }
+            if let Some(target_raw) = hval
+                .get("instructionsTarget")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let t = expand_home_path(target_raw, home);
+                let ok = fs::symlink_metadata(&t)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && fs::read_link(&t).ok().as_deref() == Some(canonical.as_path());
+                if !ok && let Some(name) = t.file_name().and_then(|n| n.to_str()) {
+                    issues.push(format!("link:{name}"));
+                }
             }
         }
     }
 
-    let pi_settings = home.join(".pi/agent/settings.json");
-    if pi_settings.exists() {
-        match fs::read_to_string(&pi_settings)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        {
-            Some(d) => {
-                let mut want_p = "opencode-go".to_string();
-                let mut want_m = "deepseek-v4.1-flash".to_string();
-                let fc = agents_dir.join("fleet.json");
-                if let Ok(fc_raw) = fs::read_to_string(&fc)
-                    && let Ok(fc_val) = serde_json::from_str::<Value>(&fc_raw)
-                    && let Some(pi_c) = fc_val.get("harness").and_then(|h| h.get("pi"))
+    let pi_enabled = host_cfg.map(|h| h.has_harness("pi")).unwrap_or(true);
+    if pi_enabled
+        && let Some(pi_c) = cfg.as_ref().and_then(|c| c.harness.get("pi"))
+    {
+        let want_p = pi_c.get("defaultProvider").and_then(Value::as_str);
+        let want_m = pi_c.get("defaultModel").and_then(Value::as_str);
+        if want_p.is_some() || want_m.is_some() {
+            let settings_target = pi_c
+                .get("settingsTarget")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("~/.pi/agent/settings.json");
+            let pi_settings = expand_home_path(settings_target, home);
+            if pi_settings.exists() {
+                match fs::read_to_string(&pi_settings)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 {
-                    if let Some(p) = pi_c.get("defaultProvider").and_then(Value::as_str) {
-                        want_p = p.to_string();
+                    Some(d) => {
+                        let got_p = d.get("defaultProvider").and_then(Value::as_str);
+                        let got_m = d.get("defaultModel").and_then(Value::as_str);
+                        let p_mismatch = want_p.is_some() && got_p != want_p;
+                        let m_mismatch = want_m.is_some() && got_m != want_m;
+                        if p_mismatch || m_mismatch {
+                            issues.push("pi-model".to_string());
+                        }
                     }
-                    if let Some(m) = pi_c.get("defaultModel").and_then(Value::as_str) {
-                        want_m = m.to_string();
-                    }
-                }
-                let got_p = d.get("defaultProvider").and_then(Value::as_str);
-                let got_m = d.get("defaultModel").and_then(Value::as_str);
-                if got_p != Some(want_p.as_str()) || got_m != Some(want_m.as_str()) {
-                    issues.push("pi-model".to_string());
+                    None => issues.push("pi-json".to_string()),
                 }
             }
-            None => issues.push("pi-json".to_string()),
         }
     }
 
@@ -1175,6 +1219,14 @@ fn probe_project(proj: &ExpectedProject, path_env: &str) -> ProjectStatus {
     }
 }
 
+fn current_os() -> String {
+    if cfg!(target_os = "macos") {
+        "darwin".to_string()
+    } else {
+        std::env::consts::OS.to_string()
+    }
+}
+
 /// Probe the local host in pure Rust (no Python subprocess).
 pub fn probe_local_host(
     agents_dir: &Path,
@@ -1185,40 +1237,18 @@ pub fn probe_local_host(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
     let path_env = augmented_path(&home);
+    let os = current_os();
 
     let agents_rev = probe_agents_rev(agents_dir, &path_env);
 
+    let probe_targets = fleet_core::FleetConfig::load(agents_dir.join("fleet.json"))
+        .map(|cfg| cfg.all_probe_targets(&os))
+        .unwrap_or_default();
+
     let mut versions = BTreeMap::new();
-    for (tool, args) in [
-        ("paseo", &["--version"][..]),
-        ("pi", &["--version"][..]),
-        ("agy", &["--version"][..]),
-        ("claude", &["--version"][..]),
-        ("rex", &["version"][..]),
-        ("tape", &["--version"][..]),
-        ("mote", &["--version"][..]),
-        ("gh", &["--version"][..]),
-        ("opencode", &["--version"][..]),
-        ("deadbolt", &["--version"][..]),
-        ("node", &["--version"][..]),
-        ("rustc", &["--version"][..]),
-        ("go", &["version"][..]),
-        ("pnpm", &["--version"][..]),
-        ("bun", &["--version"][..]),
-        ("uv", &["--version"][..]),
-        ("rg", &["--version"][..]),
-        ("fd", &["--version"][..]),
-        ("tmux", &["-V"][..]),
-        ("sqlite3", &["--version"][..]),
-        ("python3", &["--version"][..]),
-        ("cf", &["--version"][..]),
-        ("jq", &["--version"][..]),
-        ("playwright-cli", &["--version"][..]),
-        ("biome", &["--version"][..]),
-        ("obi", &["--version"][..]),
-        ("eas", &["--version"][..]),
-    ] {
-        versions.insert(tool.to_string(), first_version(tool, args, &path_env));
+    for (tool, args) in probe_targets {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        versions.insert(tool.clone(), first_version(&tool, &arg_refs, &path_env));
     }
 
     let mut auth = BTreeMap::new();
@@ -1234,8 +1264,8 @@ pub fn probe_local_host(
     let shell = probe_shell(&home, &path_env);
     let deadbolt = probe_deadbolt(&path_env);
     let mcp = probe_mcp(&home, agents_dir, &path_env);
-    let tools = probe_tools(&home, agents_dir);
-    let drift = check_drift(&home, agents_dir);
+    let tools = probe_tools(&home, agents_dir, host_name);
+    let drift = check_drift(&home, agents_dir, host_name);
 
     let projects = expected_projects
         .iter()
@@ -1244,6 +1274,7 @@ pub fn probe_local_host(
 
     LocalProbeResult {
         host_name: host_name.to_string(),
+        os,
         agents_rev,
         shell,
         versions,

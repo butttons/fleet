@@ -1,6 +1,6 @@
 /** Pure view-model: everything the views show, derived from one snapshot and the active host group. */
 import type { Account, FleetSnapshot, Host, Project, ProjectGitMeta, ProjectState, UsageWindow } from "./domain.ts"
-import type { GlyphName } from "./glyphs.ts"
+import { type GlyphName, glyphs } from "./glyphs.ts"
 
 export const ALL = "all"
 export const DASH = "–"
@@ -80,6 +80,9 @@ export const hostCompute = (s: FleetSnapshot, id: string): string => {
   return DASH
 }
 
+export const anyHostHasServerId = (hosts: ReadonlyArray<HostEntry>): boolean =>
+  hosts.some(({ host }) => typeof host.paseo?.serverId === "string" && host.paseo.serverId.length > 0)
+
 export const daemon = (s: FleetSnapshot, id: string): { readonly health: Health; readonly text: string; readonly title?: string } => {
   const status = s.status[id]
   if (status === undefined) return { health: "pending", text: "probing" }
@@ -89,11 +92,17 @@ export const daemon = (s: FleetSnapshot, id: string): { readonly health: Health;
   }
   if (status.error !== undefined) return { health: "down", text: "unreachable", title: status.error }
   const host = s.manifest.hosts[id]
-  if (host !== undefined && !host.harnesses.includes("paseo")) {
-    return { health: "ok", text: "online" }
+  if (host !== undefined && host.harnesses.includes("paseo")) {
+    const paseo = status.services?.paseo ?? "-"
+    return { health: paseo.startsWith("up") ? "ok" : "down", text: paseo === "-" ? "no daemon" : paseo }
   }
-  const paseo = status.services?.paseo ?? "-"
-  return { health: paseo.startsWith("up") ? "ok" : "down", text: paseo === "-" ? "no daemon" : paseo }
+  const services = status.services ?? {}
+  for (const [svc, val] of Object.entries(services)) {
+    if (host?.harnesses.includes(svc) && val && val !== "-") {
+      return { health: val.startsWith("down") || val === "off" ? "down" : "ok", text: val }
+    }
+  }
+  return { health: "ok", text: "online" }
 }
 
 export const drift = (s: FleetSnapshot, id: string): Cell | null => {
@@ -136,9 +145,10 @@ export const shellCell = (s: FleetSnapshot, id: string): Cell => {
   const base = [sh.default, sh.version].filter(Boolean).join(" ")
   const text = [base, sh.theme].filter(Boolean).join(", ") || DASH
   const plugins = sh.plugins ?? []
-  const missing = wanted ? wanted.plugins.filter((p) => !plugins.includes(p)) : []
+  const shellMatches = wanted === undefined || wanted.default === "" || sh.default === wanted.default
+  const missing = wanted && shellMatches ? wanted.plugins.filter((p) => !plugins.includes(p)) : []
   const mismatch = wanted !== undefined && (
-    (wanted.default !== "" && sh.default !== wanted.default) ||
+    !shellMatches ||
     (wanted.theme !== "" && sh.theme !== wanted.theme) ||
     missing.length > 0
   )
@@ -185,14 +195,14 @@ export const peerSources = (hosts: ReadonlyArray<HostEntry>) =>
 
 // ── Profiles ────────────────────────────────────────────────────────────────
 
-const providerGlyphs: Record<string, GlyphName> = {
+const providerGlyphAliases: Record<string, GlyphName> = {
   antigravity: "agy",
-  claude: "claude",
-  pi: "pi",
-  opencode: "opencode",
   "opencode-go": "opencode"
 }
-export const providerGlyph = (provider: string): GlyphName | null => providerGlyphs[provider] ?? null
+export const providerGlyph = (provider: string): GlyphName | null => {
+  const mapped = providerGlyphAliases[provider] ?? provider
+  return mapped in glyphs ? (mapped as GlyphName) : null
+}
 
 export const profileRows = (s: FleetSnapshot) =>
   Object.entries(s.manifest.profiles).map(([id, p]) => ({
@@ -203,65 +213,52 @@ export const profileRows = (s: FleetSnapshot) =>
     model: p.model.split("/").at(-1) ?? p.model
   }))
 
-// ── ADE, Harnesses & Harness Tools ──────────────────────────────────────────
-
-const ADE_ORDER = ["paseo", "rex"] as const
-const ADE_SET = new Set<string>(ADE_ORDER)
-const HARNESS_ORDER = ["pi", "agy", "claude", "opencode"] as const
-const HARNESS_SET = new Set<string>(HARNESS_ORDER)
-const TOOL_ORDER = ["hcurl", "tape", "mote", "deadbolt", "obi", "eas"] as const
-const TOOL_SET = new Set<string>(TOOL_ORDER)
-const adeRank = (id: string) => (ADE_ORDER.includes(id as (typeof ADE_ORDER)[number]) ? ADE_ORDER.indexOf(id as (typeof ADE_ORDER)[number]) : ADE_ORDER.length)
-const harnessRank = (id: string) => (HARNESS_ORDER.includes(id as (typeof HARNESS_ORDER)[number]) ? HARNESS_ORDER.indexOf(id as (typeof HARNESS_ORDER)[number]) : HARNESS_ORDER.length)
-const toolRank = (id: string) => (TOOL_ORDER.includes(id as (typeof TOOL_ORDER)[number]) ? TOOL_ORDER.indexOf(id as (typeof TOOL_ORDER)[number]) : TOOL_ORDER.length)
+// ── ADE, Harnesses & Harness Tools (100% manifest-driven) ──────────────────
 
 export interface HarnessRow {
   readonly id: string
   readonly pinned: string
   readonly isTool: boolean
+  readonly icon?: string
 }
 
 export const adeRows = (s: FleetSnapshot): ReadonlyArray<HarnessRow> => {
-  const { harnesses = {} } = s.manifest.versions
-  return Object.entries(harnesses)
-    .filter(([id]) => ADE_SET.has(id))
-    .map(([id, pinned]) => ({ id, pinned, isTool: false }))
-    .sort((a, b) => adeRank(a.id) - adeRank(b.id) || a.id.localeCompare(b.id))
+  const ades = s.manifest.versions.ades ?? {}
+  return Object.entries(ades).map(([id, pinned]) => ({
+    id,
+    pinned,
+    isTool: false,
+    icon: typeof s.manifest.harness[id]?.icon === "string" ? s.manifest.harness[id].icon : undefined
+  }))
 }
 
 export const harnessRows = (s: FleetSnapshot): ReadonlyArray<HarnessRow> => {
-  const { harnesses = {}, tools = {} } = s.manifest.versions
-  const rows: HarnessRow[] = []
-  for (const [id, pinned] of Object.entries(harnesses)) {
-    if (!ADE_SET.has(id)) rows.push({ id, pinned, isTool: false })
-  }
-  for (const [id, pinned] of Object.entries(tools)) {
-    if (HARNESS_SET.has(id) && !rows.some((r) => r.id === id)) {
-      rows.push({ id, pinned, isTool: true })
-    }
-  }
-  return rows.sort((a, b) => harnessRank(a.id) - harnessRank(b.id) || a.id.localeCompare(b.id))
+  const harnesses = s.manifest.versions.harnesses ?? {}
+  return Object.entries(harnesses).map(([id, pinned]) => ({
+    id,
+    pinned,
+    isTool: false,
+    icon: typeof s.manifest.harness[id]?.icon === "string" ? s.manifest.harness[id].icon : undefined
+  }))
 }
 
 export const toolRows = (s: FleetSnapshot): ReadonlyArray<HarnessRow> => {
-  const { tools = {} } = s.manifest.versions
-  const toolsByOs = (s.manifest.versions as { toolsByOs?: { darwin?: Record<string, string> } }).toolsByOs?.darwin ?? {}
+  const tools = s.manifest.versions.tools ?? {}
   const managedTools = s.manifest.tools ?? {}
   const seen = new Map<string, string>()
-  for (const id of TOOL_ORDER) {
-    const pinned = tools[id] ?? toolsByOs[id] ?? (id in managedTools ? "synced" : undefined)
-    if (pinned !== undefined) seen.set(id, pinned)
+  for (const [id, pinned] of Object.entries(tools)) {
+    seen.set(id, pinned)
   }
   for (const id of Object.keys(managedTools)) {
-    if (!seen.has(id) && !HARNESS_SET.has(id) && !ADE_SET.has(id)) {
-      seen.set(id, tools[id] ?? toolsByOs[id] ?? "synced")
+    if (!seen.has(id)) {
+      seen.set(id, "synced")
     }
   }
-  return [...seen.entries()]
-    .filter(([id]) => TOOL_SET.has(id) || id in managedTools)
-    .map(([id, pinned]) => ({ id, pinned, isTool: true }))
-    .sort((a, b) => toolRank(a.id) - toolRank(b.id) || a.id.localeCompare(b.id))
+  return [...seen.entries()].map(([id, pinned]) => ({ id, pinned, isTool: true }))
 }
+
+export const harnessMarkIds = (s: FleetSnapshot): ReadonlyArray<string> =>
+  harnessRows(s).map((r) => r.id)
 
 export const shortVersion = (v: string) => v.split("-")[0] ?? v
 
@@ -273,11 +270,8 @@ const signIn = (s: FleetSnapshot, id: string, host: Host, tool: string): string 
     const account = s.manifest.accounts[host.accounts.gh ?? ""]
     return account === undefined ? null : githubName(account.identity)
   }
-  if (tool === "agy" || tool === "pi" || tool === "claude" || tool === "eas") {
-    const how = auth?.[tool]
-    return how === undefined || how === "ok" || how === "-" ? null : how.replace("+", ", ")
-  }
-  return null
+  const how = auth?.[tool]
+  return how === undefined || how === "ok" || how === "-" ? null : how.replace("+", ", ")
 }
 
 export const harnessCell = (s: FleetSnapshot, { id, host }: HostEntry, row: HarnessRow): Cell => {
@@ -324,30 +318,73 @@ export const harnessCell = (s: FleetSnapshot, { id, host }: HostEntry, row: Harn
 export interface ExtensionRow {
   readonly id: string
   readonly kind: "hook" | "plugin" | "plugins" | "extension"
-  readonly harnesses: ReadonlyArray<"agy" | "claude" | "pi" | "paseo">
+  readonly harnesses: ReadonlyArray<string>
 }
 
-/** Hooks, plugins and extensions the manifest installs, with the harnesses that load them. */
+/** Hooks, plugins and extensions declared by any harness in the manifest. */
 export const extensionRows = (s: FleetSnapshot): ReadonlyArray<ExtensionRow> => {
-  const { agy, claude, pi, paseo } = s.manifest.harness
-  const claudeHooks = JSON.stringify(claude?.hooks ?? {})
-  const hooks = Object.keys(agy?.hooks ?? {}).map((id): ExtensionRow => ({
+  const hooksByName = new Map<string, Array<string>>()
+  const pluginsByName = new Map<string, Array<string>>()
+  const kits: Array<ExtensionRow> = []
+
+  const claudeHooksRaw = JSON.stringify(s.manifest.harness.claude?.hooks ?? {})
+
+  for (const [hname, spec] of Object.entries(s.manifest.harness)) {
+    if (!spec || typeof spec !== "object") continue
+
+    if (spec.hooks && typeof spec.hooks === "object" && !Array.isArray(spec.hooks)) {
+      if (hname === "claude") {
+        // Claude hooks are event-keyed (PreToolUse, SessionStart, ...); matched below by command prefix.
+      } else {
+        for (const hookId of Object.keys(spec.hooks)) {
+          const list = hooksByName.get(hookId) ?? []
+          if (!list.includes(hname)) list.push(hname)
+          if (claudeHooksRaw.includes(hookId.split("-")[0] ?? hookId) && !list.includes("claude")) {
+            list.push("claude")
+          }
+          hooksByName.set(hookId, list)
+        }
+      }
+    }
+
+    if (Array.isArray(spec.plugins)) {
+      for (const rawName of spec.plugins as ReadonlyArray<unknown>) {
+        if (typeof rawName !== "string" || !rawName) continue
+        const name = rawName.split("@")[0] ?? rawName
+        const list = pluginsByName.get(name) ?? []
+        if (!list.includes(hname)) list.push(hname)
+        pluginsByName.set(name, list)
+      }
+    }
+
+    if (spec.pluginKit !== undefined && spec.pluginKit !== null) {
+      const kitId = hname === "paseo"
+        ? "paseo-kit"
+        : (typeof spec.pluginKit.project === "string" && spec.pluginKit.project.length > 0
+            ? spec.pluginKit.project
+            : `${hname}-kit`)
+      kits.push({ id: kitId, kind: "plugins", harnesses: [hname] })
+    }
+
+    if (spec.piKit !== undefined && spec.piKit !== null) {
+      kits.push({ id: hname === "pi" ? "pi-kit" : `${hname}-kit`, kind: "extension", harnesses: [hname] })
+    }
+  }
+
+  const hooks: Array<ExtensionRow> = [...hooksByName.entries()].map(([id, harnesses]) => ({
     id,
     kind: "hook",
-    // Claude hooks have no names, so match on the command they run (`tape-sync` runs `tape`).
-    harnesses: claudeHooks.includes(id.split("-")[0] ?? id) ? ["agy", "claude"] : ["agy"]
+    harnesses
   }))
-  const plugins = ((agy?.plugins ?? []) as ReadonlyArray<string>).map((name): ExtensionRow => ({
-    id: name.split("@")[0] ?? name,
+  const plugins: Array<ExtensionRow> = [...pluginsByName.entries()].map(([id, harnesses]) => ({
+    id,
     kind: "plugin",
-    harnesses: ["agy"]
+    harnesses
   }))
-  const paseoKit: ReadonlyArray<ExtensionRow> = paseo?.pluginKit === undefined ? [] : [{ id: "paseo-kit", kind: "plugins", harnesses: ["paseo"] }]
-  const piKit: ReadonlyArray<ExtensionRow> = pi?.piKit === undefined ? [] : [{ id: "pi-kit", kind: "extension", harnesses: ["pi"] }]
-  return [...hooks, ...plugins, ...paseoKit, ...piKit]
+  return [...hooks, ...plugins, ...kits]
 }
 
-/** Short revision for `paseo-kit` / `pi-kit` if present in the host's status snapshot. */
+/** Short revision for a kit/extension if present in the host's status snapshot. */
 export const extensionRev = (s: FleetSnapshot, hostId: string, extId: string): string | null => {
   const st = s.status[hostId]
   if (st === undefined) return null
@@ -358,26 +395,51 @@ export const extensionRev = (s: FleetSnapshot, hostId: string, extId: string): s
   return typeof raw === "string" && raw.length > 0 ? raw.slice(0, 7) : null
 }
 
-// ── Toolchains ──────────────────────────────────────────────────────────────
-
-export const TOOLCHAINS = ["gh", "node", "python3", "rustc", "go", "pnpm", "bun", "uv", "cf", "playwright-cli", "biome", "jq", "rg", "fd", "tmux", "sqlite3"] as const
-export type ToolchainId = (typeof TOOLCHAINS)[number]
+// ── Toolchains (100% manifest-driven, OS-aware) ────────────────────────────
 
 export interface ToolchainRow {
-  readonly id: ToolchainId
+  readonly id: string
   readonly pinned: string | null
+  readonly pinnedByOs: Readonly<Record<string, string>>
   readonly isPinned: boolean
 }
 
+const normalizeOsKey = (os: string | undefined): string => {
+  const low = (os ?? "").trim().toLowerCase()
+  return low === "macos" ? "darwin" : low
+}
+
 export const toolchainRows = (s: FleetSnapshot): ReadonlyArray<ToolchainRow> => {
-  const pinnedMap = s.manifest.versions.toolchains ?? {}
-  const toolsMap = s.manifest.versions.tools ?? {}
-  const hosts = Object.keys(s.manifest.hosts)
-  return TOOLCHAINS.map((id) => {
-    const manifestVer = pinnedMap[id] ?? toolsMap[id] ?? null
-    if (manifestVer !== null) return { id, pinned: manifestVer, isPinned: true }
-    const observed = hosts.map((h) => s.status[h]?.versions?.[id]).find((v) => typeof v === "string" && v.length > 0) ?? null
-    return { id, pinned: observed, isPinned: false }
+  const toolchains = s.manifest.versions.toolchains ?? {}
+  const toolsByOs = s.manifest.versions.toolsByOs ?? {}
+  const orderedIds: Array<string> = []
+  const byOsMap = new Map<string, Record<string, string>>()
+
+  for (const id of Object.keys(toolchains)) {
+    orderedIds.push(id)
+  }
+  for (const [osKey, osTools] of Object.entries(toolsByOs)) {
+    const normOs = normalizeOsKey(osKey)
+    if (!osTools || typeof osTools !== "object") continue
+    for (const [id, ver] of Object.entries(osTools)) {
+      if (!orderedIds.includes(id)) orderedIds.push(id)
+      const entry = byOsMap.get(id) ?? {}
+      entry[normOs] = ver
+      byOsMap.set(id, entry)
+    }
+  }
+
+  return orderedIds.map((id) => {
+    const crossVer = toolchains[id] ?? null
+    const osPins = byOsMap.get(id) ?? {}
+    const osVals = Object.values(osPins)
+    const displayPinned = crossVer ?? osVals[0] ?? null
+    return {
+      id,
+      pinned: displayPinned,
+      pinnedByOs: osPins,
+      isPinned: crossVer !== null || osVals.length > 0
+    }
   })
 }
 
@@ -388,8 +450,13 @@ export const toolchainCell = (s: FleetSnapshot, { id }: HostEntry, row: Toolchai
   if (status.error !== undefined) return { text: "unreachable", tone: "muted", title: status.error }
   const installed = status.versions?.[row.id] ?? null
   if (installed === null || installed === "") return { text: "-", tone: "muted" }
-  if (row.isPinned && row.pinned !== null && installed !== row.pinned) {
-    return { text: `${shortVersion(installed)}, not pinned`, tone: "alert", title: `${installed}, expected ${row.pinned}` }
+
+  const hostOs = normalizeOsKey(status.os)
+  const expected = (hostOs && row.pinnedByOs[hostOs])
+    ?? (Object.keys(row.pinnedByOs).length === 0 ? row.pinned : (s.manifest.versions.toolchains?.[row.id] ?? null))
+
+  if (expected !== null && installed !== expected) {
+    return { text: `${shortVersion(installed)}, not pinned`, tone: "alert", title: `${installed}, expected ${expected}` }
   }
   return { text: "ok", tone: "ink", title: installed }
 }
@@ -408,7 +475,12 @@ export const toolchainSummary = (s: FleetSnapshot): string => {
   return allMatch ? (hosts.length === 1 ? "All ok" : `Same on all ${hosts.length} hosts`) : "Drift detected"
 }
 
-// ── MCP ─────────────────────────────────────────────────────────────────────
+// ── MCP (100% manifest-driven) ─────────────────────────────────────────────
+
+export const mcpHarnesses = (s: FleetSnapshot): ReadonlyArray<string> =>
+  Object.entries(s.manifest.harness)
+    .filter(([, spec]) => Boolean(spec && typeof spec === "object" && spec.mcpTarget))
+    .map(([id]) => id)
 
 export interface McpRow {
   readonly id: string
@@ -437,7 +509,7 @@ export const mcpCell = (s: FleetSnapshot, { id, host }: HostEntry, row: McpRow):
   const server = status.mcp?.servers?.[row.id]
   if (server === undefined) return { text: "-", tone: "muted" }
 
-  const active = (["pi", "agy", "claude"] as const).filter((k) => host.harnesses.includes(k))
+  const active = mcpHarnesses(s).filter((k) => host.harnesses.includes(k))
   const details = active.map((k) => `${k}: ${server.harnesses[k] ?? "missing"}`).join(" · ")
   const title = `${row.transport} · ${details}${server.binOk ? "" : " · binary missing"}`
 
@@ -520,7 +592,7 @@ export const toolConfigSummary = (s: FleetSnapshot): string => {
 
 export interface ActivityItem {
   readonly id: string
-  readonly icon: "config" | "paseo-kit" | "pi-kit"
+  readonly icon: string
   readonly title: string
   readonly detail: string
   readonly path: string
@@ -549,35 +621,44 @@ export const meshActivity = (s: FleetSnapshot): ReadonlyArray<ActivityItem> => {
       time: s.generatedAt === null ? "pending" : clock(s.generatedAt)
     }
   ]
-  if (s.manifest.harness.paseo?.pluginKit !== undefined) {
-    const withRev = ids.filter((id) => extensionRev(s, id, "paseo-kit") !== null)
-    const rev = withRev.length > 0 ? extensionRev(s, withRev[0]!, "paseo-kit") : null
-    items.push({
-      id: "paseo-kit",
-      icon: "paseo-kit",
-      title: "paseo-kit",
-      detail: rev !== null ? `Rev ${rev}, present on ${withRev.length} of ${ids.length} peers` : `Configured on ${ids.filter((id) => s.manifest.hosts[id]?.harnesses.includes("paseo")).length} peers`,
-      path: kitSignalPath(s, s.manifest.harness.paseo?.pluginKit?.project, "paseo-kit"),
-      time: rev !== null ? rev : "pinned"
-    })
-  }
-  if (s.manifest.harness.pi?.piKit !== undefined) {
-    const withRev = ids.filter((id) => extensionRev(s, id, "pi-kit") !== null)
-    const rev = withRev.length > 0 ? extensionRev(s, withRev[0]!, "pi-kit") : null
-    items.push({
-      id: "pi-kit",
-      icon: "pi-kit",
-      title: "pi-kit",
-      detail: rev !== null ? `Rev ${rev}, present on ${withRev.length} of ${ids.length} peers` : `Configured on ${ids.filter((id) => s.manifest.hosts[id]?.harnesses.includes("pi")).length} peers`,
-      path: kitSignalPath(s, s.manifest.harness.pi?.piKit?.project, "pi-kit"),
-      time: rev !== null ? rev : "pinned"
-    })
+  for (const [hname, spec] of Object.entries(s.manifest.harness)) {
+    if (!spec || typeof spec !== "object") continue
+    if (spec.pluginKit !== undefined && spec.pluginKit !== null) {
+      const kitId = hname === "paseo" ? "paseo-kit" : `${hname}-kit`
+      const withRev = ids.filter((id) => extensionRev(s, id, kitId) !== null)
+      const rev = withRev.length > 0 ? extensionRev(s, withRev[0]!, kitId) : null
+      items.push({
+        id: kitId,
+        icon: kitId,
+        title: kitId,
+        detail: rev !== null
+          ? `Rev ${rev}, present on ${withRev.length} of ${ids.length} peers`
+          : `Configured on ${ids.filter((id) => s.manifest.hosts[id]?.harnesses.includes(hname)).length} peers`,
+        path: kitSignalPath(s, spec.pluginKit.project, kitId),
+        time: rev !== null ? rev : "pinned"
+      })
+    }
+    if (spec.piKit !== undefined && spec.piKit !== null) {
+      const kitId = hname === "pi" ? "pi-kit" : `${hname}-kit`
+      const withRev = ids.filter((id) => extensionRev(s, id, kitId) !== null)
+      const rev = withRev.length > 0 ? extensionRev(s, withRev[0]!, kitId) : null
+      items.push({
+        id: kitId,
+        icon: kitId,
+        title: kitId,
+        detail: rev !== null
+          ? `Rev ${rev}, present on ${withRev.length} of ${ids.length} peers`
+          : `Configured on ${ids.filter((id) => s.manifest.hosts[id]?.harnesses.includes(hname)).length} peers`,
+        path: kitSignalPath(s, spec.piKit.project, kitId),
+        time: rev !== null ? rev : "pinned"
+      })
+    }
   }
   return items
 }
 
 export const isSignedOut = (s: FleetSnapshot, id: string, harness: string) =>
-  (s.status[id]?.auth as Record<string, string> | undefined)?.[harness] === "no"
+  s.status[id]?.auth?.[harness] === "no"
 
 // ── Projects ────────────────────────────────────────────────────────────────
 
@@ -610,7 +691,9 @@ export const shortAge = (ts: number | undefined): string => {
 
 export const repoLinks = (repo: string | null) => {
   if (!repo) return null
-  const base = `https://github.com/${repo}`
+  const trimmed = repo.trim().replace(/\/+$/, "").replace(/\.git$/i, "")
+  if (!trimmed) return null
+  const base = /^https?:\/\//i.test(trimmed) ? trimmed : `https://github.com/${trimmed}`
   return { repo: base, prs: `${base}/pulls`, commits: `${base}/commits`, issues: `${base}/issues`, actions: `${base}/actions` }
 }
 export interface ProjectGroup {
@@ -682,7 +765,7 @@ const doctorItem = (s: FleetSnapshot, line: string): Attention => {
   const item = (title: string, detail: string | null = null): Attention => ({ key: line, title, detail, command })
   const accountFor = (slot: string) => planned(s.manifest.accounts[s.manifest.hosts[host]?.accounts[slot] ?? ""])
 
-  const signedOut = /^(agy|pi|claude) (?:not logged in|has no auth|not authenticated)/.exec(problem)
+  const signedOut = /^(\S+) (?:not logged in|has no auth|not authenticated)/.exec(problem)
   if (signedOut) return item(`${signedOut[1]} is logged out on ${host}`, accountFor(signedOut[1]!))
   const rev = /^config rev (\S+) != \S+ (\S+)/.exec(problem)
   if (rev) return item(`${host} config is behind`, `On ${rev[1]}, cockpit is on ${rev[2]}`)
@@ -713,7 +796,7 @@ export const attention = (s: FleetSnapshot): ReadonlyArray<Attention> => {
   return [...items.filter(urgent), ...missing, ...items.filter((a) => !urgent(a))]
 }
 
-// ── Accounts ────────────────────────────────────────────────────────────────
+// ── Accounts (100% manifest-driven) ────────────────────────────────────────
 
 export interface QuotaWindow {
   readonly label: string
@@ -722,7 +805,7 @@ export interface QuotaWindow {
 }
 export interface AccountRow {
   readonly id: string
-  readonly glyph: GlyphName
+  readonly icon: string
   readonly service: string
   readonly plan: string | null
   readonly identity: string
@@ -730,10 +813,11 @@ export interface AccountRow {
   readonly windows: ReadonlyArray<QuotaWindow>
 }
 
-const services: Record<string, { readonly slot: string; readonly provider: string; readonly name: string; readonly glyph: GlyphName }> = {
-  antigravity: { slot: "agy", provider: "antigravity", name: "Antigravity", glyph: "agy" },
-  claude: { slot: "claude", provider: "claude", name: "Claude", glyph: "claude" },
-  "opencode-go": { slot: "pi", provider: "opencode-go", name: "OpenCode", glyph: "opencode" }
+const knownServices: Record<string, { readonly provider: string; readonly name: string; readonly icon: string }> = {
+  antigravity: { provider: "antigravity", name: "Antigravity", icon: "agy" },
+  claude: { provider: "claude", name: "Claude", icon: "claude" },
+  "opencode-go": { provider: "opencode-go", name: "OpenCode", icon: "opencode" },
+  github: { provider: "github", name: "GitHub", icon: "gh" }
 }
 
 /** `alice@example.com` as `alice`, `Acme company key` as `Acme`. */
@@ -763,42 +847,43 @@ const quotaWindows = (windows: ReadonlyArray<UsageWindow>, from: string | null):
   )
 }
 
-const SERVICE_ORDER = Object.keys(services)
-
 export const accountRows = (s: FleetSnapshot) => {
+  const hostEntries = allHosts(s)
   const rows = Object.entries(s.manifest.accounts).flatMap(([id, account]): ReadonlyArray<AccountRow> => {
-    const service = services[account.service]
-    if (service === undefined) return []
-    const hosts = allHosts(s).filter(({ host }) => host.accounts[service.slot] === id).map((h) => h.id)
+    const hosts = hostEntries
+      .filter(({ host }) => Object.values(host.accounts).includes(id))
+      .map((h) => h.id)
     if (hosts.length === 0) return []
+
+    const meta = knownServices[account.service]
+    const provider = meta?.provider ?? account.service
+    const serviceName = meta?.name ?? capitalize(account.service)
+    const icon = meta?.icon ?? account.service
+
     const reading = hosts
-      .map((host) => s.usage[host]?.providers?.find((p) => p.id === service.provider)?.windows ?? [])
+      .map((host) => s.usage[host]?.providers?.find((p) => p.id === provider)?.windows ?? [])
       .find((windows) => windows.length > 0)
     return [{
       id,
-      glyph: service.glyph,
-      service: service.name,
+      icon,
+      service: serviceName,
       plan: account.plan === undefined ? null : capitalize(account.plan),
       identity: account.identity,
       hosts,
       windows: quotaWindows(reading ?? [], s.generatedAt)
     }]
   })
-  // The first account of each service leads (the cockpit's own), then the shared ones.
+
   const read = rows.filter((r) => r.windows.length > 0)
   const isLead = (r: AccountRow) => read.find((o) => o.service === r.service) === r
-  const byService = (a: AccountRow, b: AccountRow) =>
-    SERVICE_ORDER.findIndex((k) => services[k]!.name === a.service) - SERVICE_ORDER.findIndex((k) => services[k]!.name === b.service)
   return {
-    read: [...read.filter(isLead).sort(byService), ...read.filter((r) => !isLead(r)).sort(byService)],
+    read: [...read.filter(isLead), ...read.filter((r) => !isLead(r))],
     // A signed-out account is already listed under Needs attention.
-    unread: rows.filter((r) => r.windows.length === 0 && !r.hosts.every((host) => isSignedOut(s, host, r.glyph)))
+    unread: rows.filter((r) => r.windows.length === 0 && !r.hosts.every((host) => isSignedOut(s, host, r.icon)))
   }
 }
 
 // ── Header ──────────────────────────────────────────────────────────────────
 
-export const clock = (iso: string) => {
-  const d = new Date(iso)
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
-}
+/** `14:05`: wall-clock time of the snapshot in the browser's locale. */
+export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })

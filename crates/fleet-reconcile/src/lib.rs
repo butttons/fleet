@@ -8,8 +8,8 @@ pub mod sync_local;
 pub mod sync_remote;
 
 pub use git::{
-    GIT_SHIM_SCRIPT, PullOutcome, ShimStatus, install_git_shim, pull_repo_ff_only,
-    reconcile_git_identity,
+    GIT_SHIM_SCRIPT, PullOutcome, ShimStatus, cleanup_git_coauthor_artifacts, install_git_shim,
+    pull_repo_ff_only, reconcile_git_identity,
 };
 pub use paseo_plugins::{PluginAction, PluginSyncSummary, reconcile_paseo_plugins};
 pub use probe::{
@@ -234,38 +234,31 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_git_identity_writes_env_and_respects_signing_key() {
+    fn reconcile_git_identity_sets_signing_and_cleans_coauthor_artifacts() {
         let tmp = TempDir::new("git-identity");
         let fake_home = tmp.path().join("home");
         let ssh_dir = fake_home.join(".ssh");
+        let env_dir = fake_home.join(".config/fleet");
+        let bin_dir = fake_home.join(".local/bin");
         fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
         let signing_key = ssh_dir.join("test_signing.pub");
         fs::write(&signing_key, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest\n").unwrap();
 
+        // Seed legacy co-author artifacts that must be cleaned up on sync.
+        let env_path = env_dir.join("git-identity.env");
+        fs::write(&env_path, "FLEET_COAUTHOR_AGY='agy <agy@example.com>'\n").unwrap();
+        let legacy_shim = bin_dir.join("git");
+        fs::write(
+            &legacy_shim,
+            "#!/usr/bin/env bash\n# fleet-reconcile\n# FLEET_COAUTHOR_AGY\n",
+        )
+        .unwrap();
+
         let mut host_keys = std::collections::BTreeMap::new();
         host_keys.insert("node-a".to_string(), "~/.ssh/test_signing.pub".to_string());
-        let mut harnesses = std::collections::BTreeMap::new();
-        harnesses.insert(
-            "agy".to_string(),
-            fleet_core::GitCoAuthorHarness {
-                label: "agy".to_string(),
-                email: "agy@example.com".to_string(),
-            },
-        );
-        harnesses.insert(
-            "claude".to_string(),
-            fleet_core::GitCoAuthorHarness {
-                label: "claude".to_string(),
-                email: "claude@example.com".to_string(),
-            },
-        );
-        harnesses.insert(
-            "pi".to_string(),
-            fleet_core::GitCoAuthorHarness {
-                label: "pi".to_string(),
-                email: "pi@example.com".to_string(),
-            },
-        );
 
         let git_cfg = fleet_core::GitConfig {
             user: Some(fleet_core::GitUserConfig {
@@ -278,26 +271,12 @@ mod tests {
                 default_key: Some("~/.ssh/missing.pub".to_string()),
                 host_keys,
             }),
-            co_author: Some(fleet_core::GitCoAuthorConfig {
-                enabled: true,
-                skip_public: true,
-                harnesses,
-            }),
         };
 
-        let skip_repos = vec!["acme/public-repo".to_string()];
-        let warnings = reconcile_git_identity("node-a", &fake_home, &git_cfg, &skip_repos).unwrap();
+        let warnings = reconcile_git_identity("node-a", &fake_home, &git_cfg).unwrap();
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-
-        let env_path = fake_home.join(".config/fleet/git-identity.env");
-        let mode = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-        let env_text = fs::read_to_string(&env_path).unwrap();
-        assert!(env_text.contains("FLEET_HOST='node-a'"));
-        assert!(env_text.contains("FLEET_SKIP_COAUTHOR_REPOS='acme/public-repo'"));
-        assert!(env_text.contains("FLEET_COAUTHOR_AGY='agy · node-a <agy@example.com>'"));
-        assert!(env_text.contains("FLEET_COAUTHOR_CLAUDE='claude · node-a <claude@example.com>'"));
-        assert!(env_text.contains("FLEET_COAUTHOR_PI='pi · node-a <pi@example.com>'"));
+        assert!(!env_path.exists(), "git-identity.env should be removed");
+        assert!(!legacy_shim.exists(), "legacy co-author git shim should be removed");
 
         let gitconfig = fs::read_to_string(fake_home.join(".gitconfig")).unwrap();
         assert!(gitconfig.contains("Test User"));
@@ -307,205 +286,9 @@ mod tests {
         assert!(gitconfig.contains(&signing_key.to_string_lossy().to_string()));
 
         // Missing signing key on another host warns without failing.
-        let warnings_b = reconcile_git_identity("node-b", &fake_home, &git_cfg, &[]).unwrap();
+        let warnings_b = reconcile_git_identity("node-b", &fake_home, &git_cfg).unwrap();
         assert_eq!(warnings_b.len(), 1);
         assert!(warnings_b[0].contains("missing.pub"));
-
-        // When skip_public is false, FLEET_SKIP_COAUTHOR_REPOS is empty.
-        let mut no_skip_cfg = git_cfg.clone();
-        no_skip_cfg.co_author.as_mut().unwrap().skip_public = false;
-        let _ = reconcile_git_identity("node-a", &fake_home, &no_skip_cfg, &skip_repos).unwrap();
-        let env_text_no_skip = fs::read_to_string(&env_path).unwrap();
-        assert!(env_text_no_skip.contains("FLEET_SKIP_COAUTHOR_REPOS=''"));
-    }
-
-    #[test]
-    fn git_shim_skips_coauthor_on_public_repos() {
-        let tmp = TempDir::new("shim-skip-public");
-        let fake_home = tmp.path().join("home");
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(fake_home.join(".config/fleet")).unwrap();
-
-        let env_file = fake_home.join(".config/fleet/git-identity.env");
-        fs::write(
-            &env_file,
-            "FLEET_HOST='test-host'\n\
-FLEET_SKIP_COAUTHOR_REPOS='acme/public-repo acme/other-public'\n\
-FLEET_COAUTHOR_AGY='agy · test-host <agy@example.com>'\n",
-        )
-        .unwrap();
-
-        install_git_shim(&bin_dir).unwrap();
-        let shim = bin_dir.join("git");
-        let cur_path = std::env::var("PATH").unwrap_or_default();
-        let test_path = format!("{}:{cur_path}", bin_dir.display());
-
-        let commit_with_origin = |name: &str, origin: &str| -> String {
-            let repo_dir = tmp.path().join(name);
-            fs::create_dir_all(&repo_dir).unwrap();
-            run_git_ok(&repo_dir, &["init", "-b", "main"]);
-            run_git_ok(&repo_dir, &["remote", "add", "origin", origin]);
-            fs::write(repo_dir.join("file.txt"), "hello\n").unwrap();
-            run_git_ok(&repo_dir, &["add", "file.txt"]);
-            let out = Command::new(&shim)
-                .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "test commit"])
-                .env("PATH", &test_path)
-                .env("HOME", &fake_home)
-                .env("GIT_AUTHOR_NAME", "Test User")
-                .env("GIT_AUTHOR_EMAIL", "user@example.com")
-                .env("GIT_COMMITTER_NAME", "Test User")
-                .env("GIT_COMMITTER_EMAIL", "user@example.com")
-                .env("ANTIGRAVITY_AGENT", "1")
-                .env_remove("FLEET_GIT_SHIM")
-                .env_remove("FLEET_NO_COAUTHOR")
-                .output()
-                .expect("run shim commit");
-            assert!(
-                out.status.success(),
-                "shim commit failed in {name}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            run_git_ok(&repo_dir, &["log", "-1", "--format=%B"])
-        };
-
-        let msg_https = commit_with_origin("pub-https", "https://github.com/acme/public-repo.git");
-        assert!(
-            !msg_https.to_lowercase().contains("co-authored-by:"),
-            "expected no trailer for public https repo, got: {msg_https}"
-        );
-
-        let msg_ssh = commit_with_origin("pub-ssh", "git@github.com:Acme/Public-Repo.git");
-        assert!(
-            !msg_ssh.to_lowercase().contains("co-authored-by:"),
-            "expected no trailer for public ssh repo, got: {msg_ssh}"
-        );
-
-        let msg_priv = commit_with_origin("priv", "https://github.com/acme/private-repo.git");
-        assert!(
-            msg_priv.contains("Co-authored-by: agy · test-host <agy@example.com>"),
-            "expected trailer for private repo, got: {msg_priv}"
-        );
-    }
-
-    #[test]
-    fn git_shim_stamps_coauthor_for_harnesses_and_skips_human_or_existing() {
-        let tmp = TempDir::new("shim-coauthor");
-        let fake_home = tmp.path().join("home");
-        let bin_dir = tmp.path().join("bin");
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir_all(fake_home.join(".config/fleet")).unwrap();
-        fs::create_dir_all(&repo_dir).unwrap();
-        run_git_ok(&repo_dir, &["init", "-b", "main"]);
-
-        let env_file = fake_home.join(".config/fleet/git-identity.env");
-        fs::write(
-            &env_file,
-            "FLEET_HOST='test-host'\n\
-FLEET_COAUTHOR_AGY='agy · test-host <agy@example.com>'\n\
-FLEET_COAUTHOR_CLAUDE='claude · test-host <claude@example.com>'\n\
-FLEET_COAUTHOR_PI='pi · test-host <pi@example.com>'\n",
-        )
-        .unwrap();
-
-        install_git_shim(&bin_dir).unwrap();
-        let shim = bin_dir.join("git");
-        let cur_path = std::env::var("PATH").unwrap_or_default();
-        let test_path = format!("{}:{cur_path}", bin_dir.display());
-
-        let commit_and_msg = |file: &str, args: &[&str], extra_env: &[(&str, &str)]| -> String {
-            fs::write(repo_dir.join(file), "x\n").unwrap();
-            run_git_ok(&repo_dir, &["add", file]);
-            let mut cmd = Command::new(&shim);
-            cmd.args(args)
-                .env("PATH", &test_path)
-                .env("HOME", &fake_home)
-                .env("GIT_AUTHOR_NAME", "Test User")
-                .env("GIT_AUTHOR_EMAIL", "user@example.com")
-                .env("GIT_COMMITTER_NAME", "Test User")
-                .env("GIT_COMMITTER_EMAIL", "user@example.com")
-                .env_remove("FLEET_GIT_SHIM")
-                .env_remove("FLEET_NO_COAUTHOR")
-                .env_remove("ANTIGRAVITY_AGENT")
-                .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-                .env_remove("CLAUDECODE")
-                .env_remove("CLAUDE_CODE_ENTRYPOINT")
-                .env_remove("PI_SESSION")
-                .env_remove("PI_CODING_AGENT");
-            for (k, v) in extra_env {
-                cmd.env(k, v);
-            }
-            let out = cmd.output().expect("run shim commit");
-            assert!(
-                out.status.success(),
-                "shim commit failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            run_git_ok(&repo_dir, &["log", "-1", "--format=%B"])
-        };
-
-        let r = repo_dir.to_str().unwrap();
-
-        // AGY env var stamps trailer (with -C before commit).
-        let msg_agy = commit_and_msg(
-            "a.txt",
-            &["-C", r, "commit", "-m", "agy commit"],
-            &[("ANTIGRAVITY_AGENT", "1")],
-        );
-        assert!(msg_agy.contains("Co-authored-by: agy · test-host <agy@example.com>"), "got: {msg_agy}");
-
-        // CLAUDE env var stamps trailer.
-        let msg_claude = commit_and_msg(
-            "b.txt",
-            &["-C", r, "commit", "-m", "claude commit"],
-            &[("CLAUDECODE", "1")],
-        );
-        assert!(msg_claude.contains("Co-authored-by: claude · test-host <claude@example.com>"), "got: {msg_claude}");
-
-        // PI env var stamps trailer.
-        let msg_pi = commit_and_msg(
-            "c.txt",
-            &["-C", r, "commit", "-m", "pi commit"],
-            &[("PI_SESSION", "1")],
-        );
-        assert!(msg_pi.contains("Co-authored-by: pi · test-host <pi@example.com>"), "got: {msg_pi}");
-
-        // Human commit (no harness env var and no harness ancestor process) has no Co-authored-by trailer.
-        // Put a stub `ps` first in PATH so this test stays deterministic when run inside agy/claude/pi.
-        let human_bin = tmp.path().join("human_bin");
-        fs::create_dir_all(&human_bin).unwrap();
-        let stub_ps = human_bin.join("ps");
-        fs::write(&stub_ps, "#!/bin/sh\necho '1 /bin/zsh'\n").unwrap();
-        fs::set_permissions(&stub_ps, fs::Permissions::from_mode(0o755)).unwrap();
-        let human_path = format!("{}:{test_path}", human_bin.display());
-        let msg_human = commit_and_msg(
-            "d.txt",
-            &["-C", r, "commit", "-m", "human commit"],
-            &[("PATH", &human_path)],
-        );
-        assert!(!msg_human.to_lowercase().contains("co-authored-by:"), "got: {msg_human}");
-
-        // Existing Co-authored-by trailer is not duplicated.
-        let msg_existing = commit_and_msg(
-            "e.txt",
-            &["-C", r, "commit", "-m", "manual\n\nCo-authored-by: someone <s@example.com>"],
-            &[("ANTIGRAVITY_AGENT", "1")],
-        );
-        assert_eq!(msg_existing.to_lowercase().matches("co-authored-by:").count(), 1, "got: {msg_existing}");
-
-        // FLEET_NO_COAUTHOR=1 opts out.
-        let msg_optout = commit_and_msg(
-            "f.txt",
-            &["-C", r, "commit", "-m", "opt out"],
-            &[("ANTIGRAVITY_AGENT", "1"), ("FLEET_NO_COAUTHOR", "1")],
-        );
-        assert!(!msg_optout.to_lowercase().contains("co-authored-by:"), "got: {msg_optout}");
-    }
-
-    fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
     }
 
     #[test]
@@ -519,7 +302,13 @@ FLEET_COAUTHOR_PI='pi · test-host <pi@example.com>'\n",
         run_git_ok(&repo, &["commit", "-m", "init"]);
         run_git_ok(&repo, &["remote", "add", "origin", "https://example.com/org/sample.git"]);
 
-        let agents_dir = repo_root();
+        let agents_dir = tmp.path().join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("fleet.json"),
+            r#"{"versions":{"ades":{"paseo":"0.22.0"},"toolchains":{"gh":"2.0.0"}},"hosts":{"test-host":{"workDir":"/tmp","harnesses":["paseo"]}}}"#,
+        )
+        .unwrap();
         let expected = vec![ExpectedProject {
             name: "sample-proj".to_string(),
             path: repo.clone(),
@@ -796,13 +585,118 @@ FLEET_COAUTHOR_PI='pi · test-host <pi@example.com>'\n",
             serde_json::to_string_pretty(&fleet_json).unwrap(),
         )
         .unwrap();
-        let probed = probe_tools(&home, &agents_dir);
+        let probed = probe_tools(&home, &agents_dir, "host-a");
         assert_eq!(probed["hcurl"].status, "ok");
         assert_eq!(probed["js"].status, "ok");
         assert_eq!(probed["jm"].status, "ok");
         assert_eq!(probed["tm"].status, "ok");
         assert_eq!(probed["traw"].status, "ok");
-        assert_eq!(probed["skip-me"].status, "missing");
+        assert!(!probed.contains_key("skip-me"), "host-scoped tool must not report missing on other hosts");
+
+        let probed_b = probe_tools(&home, &agents_dir, "host-b");
+        assert_eq!(probed_b["skip-me"].status, "missing");
+    }
+
+    #[test]
+    fn zero_hardcoding_synthetic_reconcile_and_probe() {
+        let tmp = TempDir::new("zero-hardcoding");
+        let root = tmp.path();
+        let agents_dir = root.join("agents");
+        let home = root.join("home");
+        fs::create_dir_all(agents_dir.join("skills/acme-skill")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(agents_dir.join("SYSTEM.md"), "# Acme System\n").unwrap();
+        fs::write(
+            agents_dir.join("mcp.json"),
+            r#"{"mcpServers":{"acme-mcp":{"url":"https://mcp.acme.example/sse"}}}"#,
+        )
+        .unwrap();
+
+        let fleet_json = serde_json::json!({
+            "versions": {
+                "ades": { "acme-hub": "1.2.3" },
+                "harnesses": { "acme-agent": "2.4.0" },
+                "tools": { "acme-lint": "0.9.1" },
+                "toolchains": { "zig": "0.14.0" }
+            },
+            "harness": {
+                "acme-hub": { "label": "Acme Hub" },
+                "acme-agent": {
+                    "label": "Acme Agent",
+                    "instructionsTarget": "~/.acme-agent/INSTRUCTIONS.md",
+                    "skillsTarget": "~/.acme-agent/skills",
+                    "mcpTarget": "~/.acme-agent/mcp.json",
+                    "mcpFormat": "json"
+                }
+            },
+            "tools": {
+                "acme-lint": {
+                    "hosts": ["node-a"],
+                    "files": [
+                        {
+                            "target": "~/.config/acme-lint/config.json",
+                            "format": "json",
+                            "content": { "strict": true }
+                        }
+                    ]
+                }
+            },
+            "accounts": {
+                "acme-acct": {
+                    "service": "acme-cloud",
+                    "identity": "ops@acme.example",
+                    "plan": "enterprise"
+                }
+            },
+            "hosts": {
+                "node-a": {
+                    "ssh": null,
+                    "role": "cockpit",
+                    "workDir": "/tmp/acme-work",
+                    "harnesses": ["acme-hub", "acme-agent"],
+                    "profiles": [],
+                    "accounts": { "acme-agent": "acme-acct" }
+                }
+            },
+            "projectGroups": {
+                "staging": ["node-a"]
+            },
+            "projects": {
+                "acme-service": {
+                    "repo": "acme/acme-service",
+                    "group": "staging",
+                    "role": "main",
+                    "visibility": "private"
+                }
+            }
+        });
+        fs::write(
+            agents_dir.join("fleet.json"),
+            serde_json::to_string_pretty(&fleet_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = reconcile_local_config(&agents_dir, &home, &fleet_json, "node-a").unwrap();
+        assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+        assert_eq!(report.instructions_ok, 1);
+        assert_eq!(report.skills_linked, 1);
+        assert_eq!(report.mcp_synced, 1);
+        assert_eq!(report.tools_synced, 1);
+
+        assert!(home.join(".acme-agent/INSTRUCTIONS.md").is_symlink());
+        assert!(home.join(".acme-agent/skills/acme-skill").is_symlink());
+        assert!(home.join(".acme-agent/mcp.json").is_file());
+        assert!(home.join(".config/acme-lint/config.json").is_file());
+
+        let probed_tools = probe_tools(&home, &agents_dir, "node-a");
+        assert_eq!(probed_tools["acme-lint"].status, "ok");
+
+        let probed_mcp = probe_mcp(&home, &agents_dir, "/usr/bin:/bin");
+        assert!(probed_mcp.servers.contains_key("acme-mcp"));
+        assert_eq!(
+            probed_mcp.servers["acme-mcp"].harnesses.get("acme-agent").map(String::as_str),
+            Some("enabled")
+        );
     }
 
     #[test]

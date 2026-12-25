@@ -70,6 +70,7 @@ export interface ToolManifest {
 
 export interface HostStatus {
   error?: string
+  os?: string
   sleeping?: boolean
   last_seen?: string
   lastSeen?: string
@@ -79,8 +80,8 @@ export interface HostStatus {
   pi_kit_rev?: string
   shell?: { default?: string; version?: string; theme?: string; plugins?: string[] }
   versions?: Record<string, string | null>
-  auth?: { agy: string; pi: string; claude: string; eas?: string }
-  services?: { paseo: string; rex: string }
+  auth?: Record<string, string>
+  services?: Record<string, string>
   mcp?: {
     servers: Record<string, {
       transport: "stdio" | "http" | string
@@ -138,9 +139,12 @@ export interface FleetSnapshot {
     shell?: { default: string; framework: string; theme: string; plugins: string[]; autoUpdate?: boolean }
     tools?: Record<string, ToolManifest>
     versions: {
-      harnesses: Record<string, string>
-      tools: Record<string, string>
+      ades?: Record<string, string>
+      harnesses?: Record<string, string>
+      tools?: Record<string, string>
       toolchains?: Record<string, string>
+      toolsByOs?: Record<string, Record<string, string>>
+      versionArgs?: Record<string, ReadonlyArray<string>>
     }
     harness: Record<string, any>
     profiles: Record<string, Profile>

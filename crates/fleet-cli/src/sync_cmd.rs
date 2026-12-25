@@ -1,11 +1,10 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use fleet_core::{FleetConfig, normalize_repo};
+use fleet_core::FleetConfig;
 use fleet_reconcile::{
-    install_git_shim, reconcile_git_identity, reconcile_local_config, run_remote_sync,
+    cleanup_git_coauthor_artifacts, reconcile_git_identity, reconcile_local_config, run_remote_sync,
 };
 
 fn current_agents_rev(agents_dir: &Path) -> String {
@@ -52,28 +51,12 @@ pub fn run_sync(
         let mut report = reconcile_local_config(agents_dir, &home, &fleet_json, &local_name)
             .with_context(|| format!("reconcile local config for '{local_name}'"))?;
         if let Some(git_cfg) = &cfg.git {
-            let skip_repos: Vec<String> = cfg
-                .projects
-                .values()
-                .filter(|p| p.visibility == "public")
-                .filter_map(|p| {
-                    let norm = normalize_repo(&p.repo);
-                    if !norm.is_empty() {
-                        Some(norm)
-                    } else {
-                        let trimmed = p.repo.trim().to_ascii_lowercase();
-                        (!trimmed.is_empty()).then_some(trimmed)
-                    }
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let git_warnings = reconcile_git_identity(&local_name, &home, git_cfg, &skip_repos)
+            let git_warnings = reconcile_git_identity(&local_name, &home, git_cfg)
                 .with_context(|| format!("reconcile git identity for '{local_name}'"))?;
             report.warnings.extend(git_warnings);
-            let bin_dir = home.join(".local").join("bin");
-            install_git_shim(&bin_dir)
-                .with_context(|| format!("install git shim in {}", bin_dir.display()))?;
+        } else {
+            cleanup_git_coauthor_artifacts(&home)
+                .with_context(|| format!("cleanup legacy git co-author artifacts for '{local_name}'"))?;
         }
         println!(
             "Local sync [{local_name}]: instructions={} skills={} profiles={} mcp={} tools={}",

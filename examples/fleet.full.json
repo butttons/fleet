@@ -23,24 +23,6 @@
         "home-server": "~/.ssh/home_server_ed25519.pub",
         "cloud-vm": "~/.ssh/cloud_vm_ed25519.pub"
       }
-    },
-    "coAuthor": {
-      "enabled": true,
-      "skipPublic": true,
-      "harnesses": {
-        "claude": {
-          "label": "Claude",
-          "email": "claude@example.com"
-        },
-        "pi": {
-          "label": "Pi",
-          "email": "pi@example.com"
-        },
-        "agy": {
-          "label": "Antigravity",
-          "email": "agy@example.com"
-        }
-      }
     }
   },
   "tools": {

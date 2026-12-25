@@ -62,7 +62,43 @@ export const GlyphIcon = <Msg>(h: Html.H<Msg>, name: GlyphName, size: number, la
     .children(...glyph.shapes.map(({ tag, attrs }) => h[tag].attrs(attrs)))
 }
 
-/** An app icon from the design, or a lettered tile for a project that has none yet. */
+/**
+ * Unified icon resolver:
+ * manifest icon (if present) -> bundled iconFiles -> customIcons (/api/icons/{name}) -> glyphs[name] -> fallback.
+ */
+const resolveIcon = <Msg>(
+  h: Html.H<Msg>,
+  name: string,
+  size: number,
+  options?: {
+    readonly manifestIcon?: string | undefined
+    readonly fallbackGlyph?: GlyphName | undefined
+    readonly label?: string | undefined
+  }
+) => {
+  const candidates = [options?.manifestIcon, name].filter((x): x is string => typeof x === "string" && x.length > 0)
+  for (const candidate of candidates) {
+    const url = iconUrl(candidate)
+    if (url !== undefined) {
+      return h.img.class("app-icon").attrs({
+        src: url,
+        width: `${size}`,
+        height: `${size}`,
+        alt: options?.label ?? ""
+      })
+    }
+    if (candidate in glyphs) {
+      return GlyphIcon(h, candidate as GlyphName, size, options?.label)
+    }
+  }
+  if (options?.fallbackGlyph !== undefined) {
+    return GlyphIcon(h, options.fallbackGlyph, size, options?.label)
+  }
+  return h.span.class("app-icon", "app-icon-letter").style({ width: `${size}px`, height: `${size}px` }).attr("aria-hidden", "true")
+    .children((name.charAt(0) || "?").toUpperCase())
+}
+
+/** An app icon from bundled/custom icons, or a lettered tile for a project that has none yet. */
 export const AppIcon = (h: H, name: string, size: number) => {
   const url = iconUrl(name)
   return url === undefined
@@ -71,14 +107,16 @@ export const AppIcon = (h: H, name: string, size: number) => {
     : h.img.class("app-icon").attrs({ src: url, width: `${size}`, height: `${size}`, alt: "" })
 }
 
-const hostGlyphs: ReadonlySet<string> = new Set(["macbook", "mac-mini", "server", "cloud", "globe"])
 export const HostIcon = (h: H, icon: string | undefined, size: number) =>
-  GlyphIcon(h, icon !== undefined && hostGlyphs.has(icon) ? (icon as GlyphName) : "server", size)
+  resolveIcon(h, icon ?? "", size, { fallbackGlyph: "server" })
 
 export const SectionIcon = (h: H, name: GlyphName, size = 16) => GlyphIcon(h, name, size)
 
 export const ProjectGroupIcon = (h: H, groupId: string, size = 14) =>
-  GlyphIcon(h, groupId === "pinned" ? "pin" : "folder", size)
+  resolveIcon(h, groupId, size, {
+    manifestIcon: groupId === "pinned" ? "pin" : undefined,
+    fallbackGlyph: "folder"
+  })
 
 export const MoonIcon = (h: H, size = 11) => GlyphIcon(h, "moon", size)
 
@@ -96,26 +134,18 @@ export const VisibilityBadge = (h: H, visibility: string, size = 11) =>
     h.span.children(visibility)
   )
 
-const vaultGlyph = (name: string): GlyphName =>
+const vaultGlyphFallback = (name: string): GlyphName =>
   name === "ssh" ? "key"
   : name === "personal" ? "user"
   : name === "control" ? "internal"
   : "deadbolt"
 
 export const VaultIcon = <Msg>(h: Html.H<Msg>, name: string, size = 13) =>
-  GlyphIcon(h, vaultGlyph(name), size)
+  resolveIcon(h, name, size, { fallbackGlyph: vaultGlyphFallback(name) })
 
-/** The mark for a harness, tool, toolchain or extension row. */
-export const RowIcon = (h: H, id: string) =>
-  id === "mote" ? AppIcon(h, "mote-cli", 14)
-  : id === "deadbolt" ? AppIcon(h, "deadbolt", 14)
-  : id === "rex" ? AppIcon(h, "rex", 14)
-  : id === "tape-sync" ? AppIcon(h, "tape", 14)
-  : id === "tape" ? AppIcon(h, "tape", 14)
-  : id === "dbx" ? AppIcon(h, "dbx", 14)
-  : id === "paper" ? AppIcon(h, "paper", 14)
-  : id in glyphs ? GlyphIcon(h, id as GlyphName, 14)
-  : AppIcon(h, id, 14)
+/** The mark for a harness, tool, toolchain, account, or extension row. */
+export const RowIcon = (h: H, id: string, size = 14, manifestIcon?: string, label?: string) =>
+  resolveIcon(h, id, size, { manifestIcon, label })
 
 export const Dot = (h: H, tone: "ok" | "down" | "sleeping" | "pending" | "stale") =>
   h.span.class("dot", `dot-${tone}`).attr("aria-hidden", "true")
@@ -183,7 +213,7 @@ export const QuotaLine = (h: H, w: QuotaWindow) =>
 
 export const UnreadAccount = (h: H, account: AccountRow) =>
   h.div.key(account.id).class("account").children(
-    h.div.class("account-icon").children(GlyphIcon(h, account.glyph, 16, account.service)),
+    h.div.class("account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
     h.div.children(
       h.p.class("account-key").children(account.identity),
       h.p.class("small").children(account.hosts.join(", "))
@@ -213,7 +243,13 @@ export const ProjectLine = (h: H, row: ProjectRow) =>
     )
   )
 
-export const harnessNames = { agy: "Antigravity", claude: "Claude", pi: "Pi", paseo: "Paseo" } as const
+export const harnessLabel = (s: FleetSnapshot, id: string): string => {
+  const custom = s.manifest.harness[id]?.label
+  if (typeof custom === "string" && custom.length > 0) return custom
+  return id
+}
 
-export const ExtensionIcons = (h: H, row: ExtensionRow, harnesses: ReadonlyArray<string>) =>
-  row.harnesses.filter((id) => harnesses.includes(id)).map((id) => GlyphIcon(h, id, 14, harnessNames[id]))
+export const ExtensionIcons = (h: H, s: FleetSnapshot, row: ExtensionRow, harnesses: ReadonlyArray<string>) =>
+  row.harnesses
+    .filter((id) => harnesses.includes(id))
+    .map((id) => RowIcon(h, id, 14, s.manifest.harness[id]?.icon, harnessLabel(s, id)))

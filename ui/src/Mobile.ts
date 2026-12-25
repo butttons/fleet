@@ -5,6 +5,7 @@ import {
   adeRows,
   ALL,
   allHosts,
+  anyHostHasServerId,
   attention,
   configRev,
   daemon,
@@ -13,6 +14,7 @@ import {
   driftSummary,
   extensionRows,
   harnessCell,
+  harnessMarkIds,
   harnessRows,
   hostCompute,
   isSignedOut,
@@ -49,7 +51,7 @@ import {
   GlyphIcon,
   GroupFilter,
   type H,
-  harnessNames,
+  harnessLabel,
   HostIcon,
   LiveDot,
   MoonIcon,
@@ -84,14 +86,13 @@ const HostIconHeader = (h: H, hosts: ReadonlyArray<HostEntry>, alignProjects = f
     )
   )
 
-const HARNESS_MARKS = ["pi", "agy", "claude"] as const
-
 const Overview = (h: H, s: FleetSnapshot) => {
   const items = attention(s)
   const hosts = allHosts(s)
   const activity = meshActivity(s)
   const totals = projectTotals(projectGroups(s, ALL))
   const { read } = accountRows(s)
+  const markIds = harnessMarkIds(s)
   return [
     items.length === 0
       ? null
@@ -118,9 +119,15 @@ const Overview = (h: H, s: FleetSnapshot) => {
             h.p.class("small", "truncate").children(subtitle)
           ),
           h.div.class("m-host-marks").children(
-            ...HARNESS_MARKS.filter((x) => host.harnesses.includes(x)).map((x) =>
+            ...markIds.filter((x) => host.harnesses.includes(x)).map((x) =>
               h.span.class("mark", !sleeping && isSignedOut(s, id, x) && "tone-alert").children(
-                GlyphIcon(h, x, 14, isSignedOut(s, id, x) ? `${harnessNames[x]}, login needed` : harnessNames[x])
+                RowIcon(
+                  h,
+                  x,
+                  14,
+                  s.manifest.harness[x]?.icon,
+                  isSignedOut(s, id, x) ? `${harnessLabel(s, x)}, login needed` : harnessLabel(s, x)
+                )
               )
             )
           ),
@@ -226,7 +233,7 @@ const Overview = (h: H, s: FleetSnapshot) => {
       ),
       ...(read.length === 0 ? [h.p.class("small").children("No quota readings yet.")] : read.map((account) =>
         h.div.key(account.id).class("m-account").children(
-          h.div.class("m-account-icon").children(GlyphIcon(h, account.glyph, 16, account.service)),
+          h.div.class("m-account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
           h.div.class("m-account-text").children(
             // A service's second account goes by its login, since the service name is taken.
             h.h3.class("truncate").children(shortIdentity(account.identity)),
@@ -241,9 +248,11 @@ const Overview = (h: H, s: FleetSnapshot) => {
 
 const HostsTab = (h: H, s: FleetSnapshot, group: string) => {
   const profiles = profileRows(s)
+  const hosts = visibleHosts(s, group)
+  const showServerId = anyHostHasServerId(hosts)
   return [
     h.div.key("filter").class("m-filter").children(GroupFilter(h, s, group)),
-    ...visibleHosts(s, group).map((entry) => {
+    ...hosts.map((entry) => {
       const { id, host } = entry
       const state = daemon(s, id)
       const sleeping = isSleeping(s, id)
@@ -260,7 +269,7 @@ const HostsTab = (h: H, s: FleetSnapshot, group: string) => {
           h.p.class("small").children(host.role)
         ),
         compute === DASH ? null : line("Compute", h.p.class("mono", "tone-soft").children(compute)),
-        line("Server ID", h.p.class("mono", "tone-ink").children(host.paseo?.serverId ?? DASH)),
+        showServerId ? line("Server ID", h.p.class("mono", "tone-ink").children(host.paseo?.serverId ?? DASH)) : null,
         line("Work dir", h.p.class("mono", "tone-soft").children(host.workDir)),
         sh.text === DASH ? null : line("Shell", CellText(h, sh, "mono")),
         line(
@@ -357,7 +366,7 @@ const HarnessesTab = (h: H, s: FleetSnapshot) => {
           h.div.class("row-icon").children(RowIcon(h, row.id)),
           h.p.class("m-harness-name").children(row.id),
           h.p.class("small", "m-harness-version").children(row.kind),
-          h.div.class("glyph-row").children(...ExtensionIcons(h, row, row.harnesses))
+          h.div.class("glyph-row").children(...ExtensionIcons(h, s, row, row.harnesses))
         )
       )
     ),

@@ -254,28 +254,35 @@ fn sync_skills(
 
     let mut linked = 0;
 
-    if let Some(claude_skills_raw) = get_str(get_obj(harness_cfg, "claude"), "skillsTarget")
-        && !claude_skills_raw.is_empty()
-    {
-        let claude_skills = expand_home(claude_skills_raw, home_dir);
-        if let Err(err) = fs::create_dir_all(&claude_skills) {
-            warnings.push(format!("skills (claude mkdir): {err}"));
-        } else {
+    if let Some(harnesses) = harness_cfg {
+        let mut keys: Vec<&String> = harnesses.keys().collect();
+        keys.sort();
+        for key in keys {
+            let h_obj = harnesses.get(key).and_then(Value::as_object);
+            let Some(skills_target_raw) = get_str(h_obj, "skillsTarget").filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let target_dir = expand_home(skills_target_raw, home_dir);
+            if let Err(err) = fs::create_dir_all(&target_dir) {
+                warnings.push(format!("skills ({key} mkdir): {err}"));
+                continue;
+            }
             for name in &expected {
                 let target = canonical_skills.join(name);
-                let link = claude_skills.join(name);
+                let link = target_dir.join(name);
                 match ensure_symlink(&link, &target) {
                     Ok(()) => linked += 1,
-                    Err(err) => warnings.push(format!("skills (claude/{name}): {err}")),
+                    Err(err) => warnings.push(format!("skills ({key}/{name}): {err}")),
                 }
             }
 
             // Prune stale symlinks pointing into canonical_skills.
             let prefix = format!("{}{}", canonical_skills.display(), std::path::MAIN_SEPARATOR);
-            if let Ok(c_entries) = fs::read_dir(&claude_skills) {
+            if let Ok(c_entries) = fs::read_dir(&target_dir) {
                 for entry in c_entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let link = claude_skills.join(&name);
+                    let link = target_dir.join(&name);
                     if let Ok(meta) = fs::symlink_metadata(&link)
                         && meta.file_type().is_symlink()
                         && let Ok(raw_target) = fs::read_link(&link)
@@ -443,12 +450,88 @@ fn sync_mcp(
         }
     };
 
-    if let Some(pi_target) = get_str(get_obj(harness_cfg, "pi"), "mcpTarget")
-        && !pi_target.is_empty()
-    {
-        let link = expand_home(pi_target, home_dir);
-        if let Err(err) = ensure_symlink(&link, &canonical_mcp) {
-            warnings.push(format!("mcp (pi): {err}"));
+    if let Some(harnesses) = harness_cfg {
+        let mut keys: Vec<&String> = harnesses.keys().collect();
+        keys.sort();
+        for key in keys {
+            let h_obj = harnesses.get(key).and_then(Value::as_object);
+            let Some(mcp_target) = get_str(h_obj, "mcpTarget").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let format = get_str(h_obj, "mcpFormat")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match key.as_str() {
+                    "agy" => "agy",
+                    "claude" => "claude",
+                    _ => "symlink",
+                });
+            let dest = expand_home(mcp_target, home_dir);
+            match format {
+                "agy" => {
+                    let mut agy_servers = Map::new();
+                    for (name, cfg_val) in servers {
+                        let mut entry = Map::new();
+                        entry.insert("disabled".to_string(), Value::Bool(false));
+                        if let Some(cfg) = cfg_val.as_object() {
+                            if let Some(url_val) = cfg.get("url") {
+                                entry.insert("serverUrl".to_string(), url_val.clone());
+                                if let Some(hdrs) = cfg.get("headers") {
+                                    entry.insert("headers".to_string(), hdrs.clone());
+                                }
+                            } else {
+                                for (k, v) in cfg {
+                                    entry.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        agy_servers.insert(name.clone(), Value::Object(entry));
+                    }
+                    let mut root = Map::new();
+                    root.insert("mcpServers".to_string(), Value::Object(agy_servers));
+                    if let Err(err) = write_json_atomic(&dest, &Value::Object(root)) {
+                        warnings.push(format!("mcp ({key}): {err}"));
+                    }
+                }
+                "claude" => {
+                    if let Some(mut claude_data) = read_json_object(&dest) {
+                        let mut claude_servers = Map::new();
+                        for (name, cfg_val) in servers {
+                            let mut entry = Map::new();
+                            if let Some(cfg) = cfg_val.as_object() {
+                                if let Some(url_val) = cfg.get("url") {
+                                    entry.insert("type".to_string(), Value::String("http".to_string()));
+                                    entry.insert("url".to_string(), url_val.clone());
+                                    if let Some(hdrs) = cfg.get("headers") {
+                                        entry.insert("headers".to_string(), hdrs.clone());
+                                    }
+                                } else {
+                                    entry.insert("type".to_string(), Value::String("stdio".to_string()));
+                                    for (k, v) in cfg {
+                                        entry.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                            claude_servers.insert(name.clone(), Value::Object(entry));
+                        }
+                        claude_data.insert("mcpServers".to_string(), Value::Object(claude_servers));
+                        if let Err(err) = write_json_atomic(&dest, &Value::Object(claude_data)) {
+                            warnings.push(format!("mcp ({key}): {err}"));
+                        }
+                    }
+                }
+                "json" => {
+                    let mut root = Map::new();
+                    root.insert("mcpServers".to_string(), Value::Object(servers.clone()));
+                    if let Err(err) = write_json_atomic(&dest, &Value::Object(root)) {
+                        warnings.push(format!("mcp ({key}): {err}"));
+                    }
+                }
+                _ => {
+                    if let Err(err) = ensure_symlink(&dest, &canonical_mcp) {
+                        warnings.push(format!("mcp ({key}): {err}"));
+                    }
+                }
+            }
         }
     }
 
@@ -456,66 +539,6 @@ fn sync_mcp(
         let roam_link = home_dir.join(".config").join("pi").join("mcp.json");
         if let Err(err) = ensure_symlink(&roam_link, &canonical_mcp) {
             warnings.push(format!("mcp (pi-roam): {err}"));
-        }
-    }
-
-    if let Some(agy_target) = get_str(get_obj(harness_cfg, "agy"), "mcpTarget")
-        && !agy_target.is_empty()
-    {
-        let mut agy_servers = Map::new();
-        for (name, cfg_val) in servers {
-            let mut entry = Map::new();
-            entry.insert("disabled".to_string(), Value::Bool(false));
-            if let Some(cfg) = cfg_val.as_object() {
-                if let Some(url_val) = cfg.get("url") {
-                    entry.insert("serverUrl".to_string(), url_val.clone());
-                    if let Some(hdrs) = cfg.get("headers") {
-                        entry.insert("headers".to_string(), hdrs.clone());
-                    }
-                } else {
-                    for (k, v) in cfg {
-                        entry.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            agy_servers.insert(name.clone(), Value::Object(entry));
-        }
-        let mut root = Map::new();
-        root.insert("mcpServers".to_string(), Value::Object(agy_servers));
-        let agy_path = expand_home(agy_target, home_dir);
-        if let Err(err) = write_json_atomic(&agy_path, &Value::Object(root)) {
-            warnings.push(format!("mcp (agy): {err}"));
-        }
-    }
-
-    if let Some(claude_target) = get_str(get_obj(harness_cfg, "claude"), "mcpTarget")
-        && !claude_target.is_empty()
-    {
-        let cp = expand_home(claude_target, home_dir);
-        if let Some(mut claude_data) = read_json_object(&cp) {
-            let mut claude_servers = Map::new();
-            for (name, cfg_val) in servers {
-                let mut entry = Map::new();
-                if let Some(cfg) = cfg_val.as_object() {
-                    if let Some(url_val) = cfg.get("url") {
-                        entry.insert("type".to_string(), Value::String("http".to_string()));
-                        entry.insert("url".to_string(), url_val.clone());
-                        if let Some(hdrs) = cfg.get("headers") {
-                            entry.insert("headers".to_string(), hdrs.clone());
-                        }
-                    } else {
-                        entry.insert("type".to_string(), Value::String("stdio".to_string()));
-                        for (k, v) in cfg {
-                            entry.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                claude_servers.insert(name.clone(), Value::Object(entry));
-            }
-            claude_data.insert("mcpServers".to_string(), Value::Object(claude_servers));
-            if let Err(err) = write_json_atomic(&cp, &Value::Object(claude_data)) {
-                warnings.push(format!("mcp (claude): {err}"));
-            }
         }
     }
 

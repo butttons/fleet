@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::doctor::DoctorShellState;
+
 /// Signal emitted when a repository branch is pushed on a fleet host.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RepoSignal {
@@ -60,7 +62,11 @@ pub struct ToolProbeStatus {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ObservedHost {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     pub agents_rev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<DoctorShellState>,
     pub versions: BTreeMap<String, String>,
     pub auth: BTreeMap<String, String>,
     pub services: BTreeMap<String, String>,

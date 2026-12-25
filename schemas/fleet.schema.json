@@ -5,14 +5,7 @@
   "description": "Declarative manifest for a single-machine or multi-host AI coding agent fleet (versions, harness configs, profiles, secrets, accounts, hosts, and projects).",
   "type": "object",
   "required": [
-    "versions",
-    "harness",
-    "profiles",
-    "secrets",
-    "accounts",
-    "hosts",
-    "projectGroups",
-    "projects"
+    "hosts"
   ],
   "additionalProperties": false,
   "properties": {
@@ -31,9 +24,14 @@
         }
       }
     },
+    "toolsLocalOnly": {
+      "type": "array",
+      "description": "Subdirectories under tools/ excluded from remote rsync.",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
     "shell": {
       "type": "object",
-      "required": ["default", "framework", "theme", "plugins"],
       "additionalProperties": false,
       "properties": {
         "default": { "type": "string", "minLength": 1 },
@@ -50,7 +48,7 @@
     },
     "git": {
       "type": "object",
-      "description": "Declarative git author identity, per-host SSH commit signing, and automatic harness Co-authored-by trailer config reconciled by fleet sync --local.",
+      "description": "Declarative git author identity and per-host SSH commit signing config reconciled by fleet sync --local.",
       "additionalProperties": false,
       "properties": {
         "user": {
@@ -74,179 +72,56 @@
               "additionalProperties": { "type": "string", "minLength": 1 }
             }
           }
-        },
-        "coAuthor": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": { "type": "boolean" },
-            "skipPublic": { "type": "boolean" },
-            "harnesses": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "object",
-                "required": ["label", "email"],
-                "additionalProperties": false,
-                "properties": {
-                  "label": { "type": "string", "minLength": 1 },
-                  "email": { "type": "string", "minLength": 1 }
-                }
-              }
-            }
-          }
         }
       }
     },
     "versions": {
       "type": "object",
-      "required": ["harnesses", "tools"],
       "additionalProperties": false,
       "properties": {
+        "ades": {
+          "type": "object",
+          "description": "Pinned Agent Development Environment (ADE) versions.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "harnesses": {
           "type": "object",
+          "description": "Pinned coding harness versions.",
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "tools": {
           "type": "object",
-          "properties": {
-            "tape": { "type": "string", "minLength": 1 },
-            "mote": { "type": "string", "minLength": 1 },
-            "gh": { "type": "string", "minLength": 1 },
-            "opencode": { "type": "string", "minLength": 1 },
-            "deadbolt": { "type": "string", "minLength": 1 },
-            "node": { "type": "string", "minLength": 1 },
-            "rustc": { "type": "string", "minLength": 1 },
-            "go": { "type": "string", "minLength": 1 },
-            "pnpm": { "type": "string", "minLength": 1 },
-            "bun": { "type": "string", "minLength": 1 },
-            "uv": { "type": "string", "minLength": 1 },
-            "cf": { "type": "string", "minLength": 1 },
-            "playwright-cli": { "type": "string", "minLength": 1 },
-            "eas": { "type": "string", "minLength": 1 }
-          },
+          "description": "Pinned harness / dev-loop tool versions.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "toolchains": {
+          "type": "object",
+          "description": "Pinned compiler, runtime, package manager, and CLI toolchain versions.",
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "toolsByOs": {
           "type": "object",
-          "description": "Per-OS pinned versions for OS-packaged or platform-specific tools (keeps versions.tools strictly cross-platform string pins).",
-          "additionalProperties": false,
-          "properties": {
-            "darwin": {
-              "type": "object",
-              "additionalProperties": { "type": "string", "minLength": 1 }
-            },
-            "linux": {
-              "type": "object",
-              "additionalProperties": { "type": "string", "minLength": 1 }
-            }
+          "description": "Per-OS pinned versions keyed by OS name (e.g. darwin, linux, freebsd).",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "string", "minLength": 1 }
+          }
+        },
+        "versionArgs": {
+          "type": "object",
+          "description": "Optional per-binary CLI argument overrides for version probing (defaults to [\"--version\"]).",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" },
+            "minItems": 1
           }
         }
       }
     },
     "harness": {
       "type": "object",
-      "required": ["pi", "agy", "claude", "codex", "paseo"],
-      "additionalProperties": false,
-      "properties": {
-        "pi": {
-          "type": "object",
-          "required": [
-            "instructionsTarget",
-            "mcpTarget",
-            "settingsTarget",
-            "defaultProvider",
-            "defaultModel",
-            "enabledModels"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "instructionsTarget": { "type": "string" },
-            "mcpTarget": { "type": "string" },
-            "settingsTarget": { "type": "string" },
-            "defaultProvider": { "type": "string" },
-            "defaultModel": { "type": "string" },
-            "defaultThinkingLevel": { "type": "string" },
-            "enabledModels": {
-              "type": "array",
-              "items": { "type": "string" },
-              "uniqueItems": true
-            },
-            "piKit": {
-              "type": "object",
-              "required": ["source", "disabledExtensions"],
-              "additionalProperties": false,
-              "properties": {
-                "source": { "type": "string" },
-                "disabledExtensions": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "uniqueItems": true
-                }
-              }
-            }
-          }
-        },
-        "agy": {
-          "type": "object",
-          "required": ["instructionsTarget", "mcpTarget"],
-          "additionalProperties": false,
-          "properties": {
-            "instructionsTarget": { "type": "string" },
-            "mcpTarget": { "type": "string" },
-            "hooksTarget": { "type": "string" },
-            "hooks": { "type": "object" },
-            "plugins": {
-              "type": "array",
-              "items": { "type": "string" },
-              "uniqueItems": true
-            }
-          }
-        },
-        "claude": {
-          "type": "object",
-          "required": ["instructionsTarget", "skillsTarget", "mcpTarget"],
-          "additionalProperties": false,
-          "properties": {
-            "instructionsTarget": { "type": "string" },
-            "skillsTarget": { "type": "string" },
-            "agentsTarget": { "type": "string" },
-            "mcpTarget": { "type": "string" },
-            "settingsTarget": { "type": "string" },
-            "settings": { "type": "object" },
-            "hooks": { "type": "object" }
-          }
-        },
-        "codex": {
-          "type": "object",
-          "required": ["instructionsTarget"],
-          "additionalProperties": false,
-          "properties": {
-            "instructionsTarget": { "type": "string" }
-          }
-        },
-        "paseo": {
-          "type": "object",
-          "required": ["configTarget"],
-          "additionalProperties": false,
-          "properties": {
-            "configTarget": { "type": "string" },
-            "pluginKit": {
-              "type": "object",
-              "required": ["project", "pluginsDir", "plugins"],
-              "additionalProperties": false,
-              "properties": {
-                "project": { "type": "string", "minLength": 1 },
-                "pluginsDir": { "type": "string", "minLength": 1 },
-                "plugins": {
-                  "type": "array",
-                  "items": { "type": "string", "minLength": 1 },
-                  "uniqueItems": true
-                }
-              }
-            }
-          }
-        }
-      }
+      "description": "Record<harnessId, HarnessConfig> — open to any harness name.",
+      "additionalProperties": { "$ref": "#/$defs/harnessConfig" }
     },
     "profiles": {
       "type": "object",
@@ -284,6 +159,65 @@
     }
   },
   "$defs": {
+    "harnessConfig": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "label": { "type": "string" },
+        "icon": { "type": "string" },
+        "instructionsTarget": { "type": "string" },
+        "skillsTarget": { "type": "string" },
+        "agentsTarget": { "type": "string" },
+        "mcpTarget": { "type": "string" },
+        "mcpFormat": { "type": "string" },
+        "configTarget": { "type": "string" },
+        "settingsTarget": { "type": "string" },
+        "hooksTarget": { "type": "string" },
+        "defaultProvider": { "type": "string" },
+        "defaultModel": { "type": "string" },
+        "defaultThinkingLevel": { "type": "string" },
+        "enabledModels": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "settings": { "type": "object" },
+        "hooks": { "type": "object" },
+        "plugins": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "pluginKit": {
+          "type": "object",
+          "required": ["project", "pluginsDir", "plugins"],
+          "additionalProperties": true,
+          "properties": {
+            "project": { "type": "string", "minLength": 1 },
+            "pluginsDir": { "type": "string", "minLength": 1 },
+            "plugins": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            }
+          }
+        },
+        "piKit": {
+          "type": "object",
+          "required": ["source"],
+          "additionalProperties": true,
+          "properties": {
+            "source": { "type": "string" },
+            "project": { "type": "string" },
+            "disabledExtensions": {
+              "type": "array",
+              "items": { "type": "string" },
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
     "paseoProfileAdapter": {
       "type": "object",
       "additionalProperties": false,
@@ -311,11 +245,11 @@
     },
     "secretItem": {
       "type": "object",
-      "required": ["provider", "account", "keychainService", "vault", "vaultId", "item", "itemId", "fields"],
-      "additionalProperties": false,
+      "required": ["provider", "fields"],
+      "additionalProperties": true,
       "properties": {
-        "provider": { "type": "string", "enum": ["1password"] },
-        "account": { "type": "string", "format": "uri" },
+        "provider": { "type": "string", "minLength": 1 },
+        "account": { "type": "string" },
         "keychainService": { "type": "string" },
         "vmEnvFile": { "type": "string" },
         "vault": { "type": "string" },
@@ -344,10 +278,7 @@
       "required": ["service", "identity"],
       "additionalProperties": false,
       "properties": {
-        "service": {
-          "type": "string",
-          "enum": ["antigravity", "claude", "opencode-go", "github"]
-        },
+        "service": { "type": "string", "minLength": 1 },
         "identity": { "type": "string" },
         "plan": { "type": "string" },
         "host": { "type": "string" }
@@ -413,7 +344,7 @@
     "host": {
       "type": "object",
       "required": ["ssh", "role", "workDir", "harnesses", "profiles", "accounts"],
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "ssh": { "type": ["string", "null"] },
         "role": { "type": "string" },
@@ -422,10 +353,9 @@
           "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true
         },
-        "icon": {
-          "type": "string",
-          "enum": ["globe", "server", "cloud", "macbook", "mac-mini", "mac-studio", "desktop"]
-        },
+        "hostname": { "type": "string", "minLength": 1 },
+        "home": { "type": "string", "minLength": 1 },
+        "icon": { "type": "string", "minLength": 1 },
         "workDir": { "type": "string" },
         "piRoam": { "type": "boolean" },
         "exeGateway": { "type": "boolean" },
@@ -453,7 +383,7 @@
     "projectInstance": {
       "type": "object",
       "required": ["host", "path"],
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "domain": { "type": "string" },
         "repo": { "type": "string" },

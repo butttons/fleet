@@ -1,20 +1,26 @@
 use std::sync::LazyLock;
 
-/// Tools eligible for `fleet upgrade --only <tool>` hints in doctor alerts.
-pub fn is_upgrade_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "pi" | "agy" | "claude" | "paseo" | "rex" | "opencode" | "deadbolt"
-    )
-}
-
-/// Cross-platform host probe script (parity with `cli/internal/status/status.go`).
+/// Cross-platform, 100% manifest-driven host probe script.
+///
+/// Consumes a JSON request payload on `sys.argv[1]` containing:
+/// - `host_name`: host key from `fleet.json`
+/// - `host_harnesses`: list of harnesses enabled on this host
+/// - `all_harnesses`: union of harnesses across all hosts
+/// - `versions`: `versions` section from `fleet.json` (`ades`, `harnesses`, `tools`, `toolchains`, `toolsByOs`, `versionArgs`)
+/// - `harness`: `harness` section from `fleet.json`
+/// - `tools`: `tools` section from `fleet.json`
+/// - `expected`: list of expected project checkouts `{name, dest, repo}`
+/// - `paseo_enabled`: bool
 pub const PROBE_SCRIPT: &str = r##"
-import json, os, re, shutil, subprocess, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 HOME = Path.home()
 AGENTS = HOME / ".agents"
+
+_PROBE_REQ = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+
+HOST_OS = "darwin" if sys.platform == "darwin" else ("linux" if sys.platform.startswith("linux") else sys.platform)
 
 EXTRA_PATHS = [
     str(HOME / ".local" / "bin"),
@@ -40,6 +46,66 @@ if nvm_versions.is_dir():
 
 ENV = os.environ.copy()
 ENV["PATH"] = ":".join(EXTRA_PATHS + [ENV.get("PATH", "")])
+
+def _load_local_fleet():
+    fj = AGENTS / "fleet.json"
+    if not fj.exists():
+        return {}
+    try:
+        return json.loads(fj.read_text())
+    except Exception:
+        return {}
+
+_LOCAL_FLEET = _load_local_fleet()
+HOST_NAME = _PROBE_REQ.get("host_name") or ""
+HOST_HARNESSES = _PROBE_REQ.get("host_harnesses")
+if HOST_HARNESSES is None:
+    HOST_HARNESSES = (_LOCAL_FLEET.get("hosts") or {}).get(HOST_NAME, {}).get("harnesses") or []
+VERSIONS_CFG = _PROBE_REQ.get("versions") if "versions" in _PROBE_REQ else (_LOCAL_FLEET.get("versions") or {})
+HARNESS_CFG = _PROBE_REQ.get("harness") if "harness" in _PROBE_REQ else (_LOCAL_FLEET.get("harness") or {})
+TOOLS_CFG = _PROBE_REQ.get("tools") if "tools" in _PROBE_REQ else (_LOCAL_FLEET.get("tools") or {})
+
+VERSION_ARG_EXCEPTIONS = {
+    "go": ["version"],
+    "rex": ["--version"],
+    "tmux": ["-V"],
+    "ssh": ["-V"],
+}
+
+def version_args_for(tool):
+    overrides = (VERSIONS_CFG or {}).get("versionArgs") or {}
+    if isinstance(overrides, dict):
+        ov = overrides.get(tool)
+        if isinstance(ov, list) and ov:
+            return [str(x) for x in ov]
+    return VERSION_ARG_EXCEPTIONS.get(tool, ["--version"])
+
+def collect_probe_targets():
+    names = set()
+    vcfg = VERSIONS_CFG or {}
+    for section in ("ades", "harnesses", "tools", "toolchains"):
+        m = vcfg.get(section)
+        if isinstance(m, dict):
+            names.update(k for k in m.keys() if k)
+    tools_by_os = vcfg.get("toolsByOs")
+    if isinstance(tools_by_os, dict):
+        for os_key, os_map in tools_by_os.items():
+            norm = "darwin" if os_key.lower() == "macos" else os_key.lower()
+            if norm == HOST_OS and isinstance(os_map, dict):
+                names.update(k for k in os_map.keys() if k)
+    for h in (_PROBE_REQ.get("all_harnesses") or HOST_HARNESSES or []):
+        if h:
+            names.add(h)
+    return [(name, version_args_for(name)) for name in sorted(names)]
+
+def matches_host_scope(scope, host_name):
+    if scope is None:
+        return False
+    if isinstance(scope, str):
+        return scope == "all" or scope == host_name
+    if isinstance(scope, list):
+        return host_name in scope
+    return False
 
 def run(cmd, timeout=4):
     try:
@@ -93,8 +159,10 @@ def pi_auth():
     if auth_file.exists():
         try:
             d = json.loads(auth_file.read_text())
-            if "opencode-go" in d:
-                parts.append("opencode-go")
+            if isinstance(d, dict):
+                for k in sorted(d.keys()):
+                    if d[k] is not None:
+                        parts.append(k)
         except Exception:
             pass
     if (HOME / ".pi" / "agent" / "exe-dev-llm-integration.json").exists():
@@ -147,28 +215,32 @@ def check_drift():
     if not canonical.exists():
         issues.append("missing SYSTEM.md")
     else:
-        for t in [
-            HOME / ".gemini" / "GEMINI.md",
-            HOME / ".claude" / "CLAUDE.md",
-            HOME / ".codex" / "AGENTS.md",
-            HOME / ".pi" / "agent" / "AGENTS.md",
-        ]:
+        for hname, hspec in sorted((HARNESS_CFG or {}).items()):
+            if HOST_HARNESSES and hname not in HOST_HARNESSES:
+                continue
+            if not isinstance(hspec, dict):
+                continue
+            target_raw = hspec.get("instructionsTarget")
+            if not target_raw:
+                continue
+            t = Path(os.path.expanduser(target_raw))
             if not t.is_symlink() or os.readlink(t) != str(canonical):
                 issues.append(f"link:{t.name}")
-    pi_settings = HOME / ".pi" / "agent" / "settings.json"
-    if pi_settings.exists():
-        try:
-            d = json.loads(pi_settings.read_text())
-            want_p, want_m = "opencode-go", "deepseek-v4.1-flash"
-            fc = AGENTS / "fleet.json"
-            if fc.exists():
-                pi_c = json.loads(fc.read_text()).get("harness", {}).get("pi", {})
-                want_p = pi_c.get("defaultProvider", want_p)
-                want_m = pi_c.get("defaultModel", want_m)
-            if d.get("defaultProvider") != want_p or d.get("defaultModel") != want_m:
-                issues.append("pi-model")
-        except Exception:
-            issues.append("pi-json")
+    pi_enabled = (not HOST_HARNESSES) or ("pi" in HOST_HARNESSES)
+    pi_c = (HARNESS_CFG or {}).get("pi") if isinstance(HARNESS_CFG, dict) else None
+    if pi_enabled and isinstance(pi_c, dict):
+        want_p = pi_c.get("defaultProvider")
+        want_m = pi_c.get("defaultModel")
+        if want_p or want_m:
+            settings_target = pi_c.get("settingsTarget") or "~/.pi/agent/settings.json"
+            pi_settings = Path(os.path.expanduser(settings_target))
+            if pi_settings.exists():
+                try:
+                    d = json.loads(pi_settings.read_text())
+                    if (want_p and d.get("defaultProvider") != want_p) or (want_m and d.get("defaultModel") != want_m):
+                        issues.append("pi-model")
+                except Exception:
+                    issues.append("pi-json")
     return issues
 
 def deadbolt_status():
@@ -218,7 +290,7 @@ def shell_status():
     theme = None
     plugins = []
     zshrc = HOME / ".zshrc"
-    if zshrc.is_file():
+    if login_shell == "zsh" and zshrc.is_file():
         try:
             in_plugins = False
             plugin_buf = []
@@ -266,14 +338,28 @@ def _load_mcp_names(path):
 
 def mcp_status():
     canonical = _load_mcp_names(AGENTS / "mcp.json")
-    pi_cfg = _load_mcp_names(HOME / ".pi" / "agent" / "mcp.json")
-    agy_cfg = _load_mcp_names(HOME / ".gemini" / "config" / "mcp_config.json")
-    claude_cfg = _load_mcp_names(HOME / ".claude.json")
+    harness_cfgs = {}
+    for hname, hspec in sorted((HARNESS_CFG or {}).items()):
+        if not isinstance(hspec, dict):
+            continue
+        target = hspec.get("mcpTarget")
+        if target:
+            harness_cfgs[hname] = _load_mcp_names(Path(os.path.expanduser(target)))
+
+    all_names = set(canonical.keys())
+    for hmap in harness_cfgs.values():
+        all_names.update(hmap.keys())
+    all_names = sorted(all_names)
 
     servers = {}
-    all_names = sorted(set(canonical) | set(pi_cfg) | set(agy_cfg) | set(claude_cfg))
     for name in all_names:
-        spec = canonical.get(name) or pi_cfg.get(name) or agy_cfg.get(name) or claude_cfg.get(name) or {}
+        spec = canonical.get(name)
+        if not spec:
+            for hmap in harness_cfgs.values():
+                if name in hmap:
+                    spec = hmap[name]
+                    break
+        spec = spec or {}
         if isinstance(spec, dict) and (spec.get("url") or spec.get("serverUrl")):
             transport = "http"
             bin_ok = True
@@ -287,12 +373,9 @@ def mcp_status():
             else:
                 bin_ok = shutil.which(cmd, path=ENV["PATH"]) is not None
         harnesses = {}
-        if name in pi_cfg:
-            harnesses["pi"] = "enabled"
-        if name in agy_cfg:
-            harnesses["agy"] = "enabled"
-        if name in claude_cfg:
-            harnesses["claude"] = "enabled"
+        for hname, hmap in harness_cfgs.items():
+            if name in hmap:
+                harnesses[hname] = "enabled"
         servers[name] = {
             "transport": transport,
             "binOk": bin_ok,
@@ -300,6 +383,10 @@ def mcp_status():
         }
 
     from concurrent.futures import ThreadPoolExecutor
+
+    pi_cfg = harness_cfgs.get("pi") or {}
+    agy_cfg = harness_cfgs.get("agy") or {}
+    claude_cfg = harness_cfgs.get("claude") or {}
 
     def _probe_pi():
         pi_exe = shutil.which("pi", path=ENV["PATH"])
@@ -382,21 +469,24 @@ def eas_auth():
     return "no"
 
 def tools_status():
-    import hashlib
     out = {}
-    fj = AGENTS / "fleet.json"
-    if not fj.exists():
+    tools = TOOLS_CFG or {}
+    if not isinstance(tools, dict):
         return out
-    try:
-        cfg = json.loads(fj.read_text())
-    except Exception:
-        return out
-    tools = cfg.get("tools") or {}
     for name, spec in tools.items():
+        if not isinstance(spec, dict):
+            continue
+        if HOST_NAME and not matches_host_scope(spec.get("hosts"), HOST_NAME):
+            continue
         files = spec.get("files") or []
         state = "ok"
         detail = ""
         for f in files:
+            if not isinstance(f, dict):
+                continue
+            file_hosts = f.get("hosts")
+            if HOST_NAME and file_hosts is not None and not matches_host_scope(file_hosts, HOST_NAME):
+                continue
             target = Path(os.path.expanduser(f.get("target", "")))
             if not target.exists():
                 state = "missing"
@@ -451,38 +541,15 @@ def tools_status():
         out[name] = entry
     return out
 
+versions_map = {}
+for bin_name, v_args in collect_probe_targets():
+    versions_map[bin_name] = first_version(bin_name, tuple(v_args))
+
 result = {
+    "os": HOST_OS,
     "agents_rev": agents_rev(),
     "shell": shell_status(),
-    "versions": {
-        "paseo": first_version("paseo"),
-        "pi": first_version("pi"),
-        "agy": first_version("agy"),
-        "claude": first_version("claude"),
-        "rex": first_version("rex", ("version",)),
-        "tape": first_version("tape"),
-        "mote": first_version("mote"),
-        "gh": first_version("gh"),
-        "opencode": first_version("opencode"),
-        "deadbolt": first_version("deadbolt"),
-        "node": first_version("node"),
-        "rustc": first_version("rustc"),
-        "go": first_version("go", ("version",)),
-        "pnpm": first_version("pnpm"),
-        "bun": first_version("bun"),
-        "uv": first_version("uv"),
-        "rg": first_version("rg"),
-        "fd": first_version("fd"),
-        "tmux": first_version("tmux", ("-V",)),
-        "sqlite3": first_version("sqlite3"),
-        "python3": first_version("python3"),
-        "cf": first_version("cf"),
-        "jq": first_version("jq"),
-        "playwright-cli": first_version("playwright-cli"),
-        "biome": first_version("biome"),
-        "obi": first_version("obi"),
-        "eas": first_version("eas"),
-    },
+    "versions": versions_map,
     "auth": {
         "agy": agy_auth(),
         "pi": pi_auth(),
@@ -502,8 +569,6 @@ print(json.dumps(result))
 "##;
 
 const COMBINED_EXTRA: &str = r#"
-_PROBE_REQ = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {"expected": [], "paseo_enabled": True}
-
 def _probe_usage():
     if _PROBE_REQ.get("paseo_enabled", True):
         exe = shutil.which("paseo", path=ENV["PATH"])

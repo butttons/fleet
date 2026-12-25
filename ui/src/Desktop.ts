@@ -2,6 +2,7 @@
 import {
   accountRows,
   adeRows,
+  anyHostHasServerId,
   attention,
   configRev,
   daemon,
@@ -16,6 +17,7 @@ import {
   hostProjectTotals,
   isSleeping,
   lastSeenAge,
+  mcpHarnesses,
   mcpRows,
   meshActivity,
   meshSummary,
@@ -149,22 +151,22 @@ const SectionHeading = (h: H, icon: GlyphName, title: string, extra?: string) =>
     extra === undefined ? null : h.p.class("small").children(extra)
   )
 
-const HOST_LABELS: ReadonlyArray<{ readonly icon: GlyphName; readonly label: string }> = [
-  { icon: "tag", label: "Role" },
-  { icon: "cpu", label: "Compute" },
-  { icon: "hash", label: "Server ID" },
-  { icon: "folder", label: "Work dir" },
-  { icon: "shell", label: "Shell" },
-  { icon: "radio", label: "Mesh peer, last seen" },
-  { icon: "pulse", label: "Paseo daemon, drift" },
-  { icon: "commit", label: "Desired config rev" }
-]
-
-const HostsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("hosts").attr("aria-label", "Hosts").children(
+const HostsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const showServerId = anyHostHasServerId(hosts)
+  const hostLabels: ReadonlyArray<{ readonly icon: GlyphName; readonly label: string }> = [
+    { icon: "tag", label: "Role" },
+    { icon: "cpu", label: "Compute" },
+    ...(showServerId ? [{ icon: "hash" as const, label: "Server ID" }] : []),
+    { icon: "folder", label: "Work dir" },
+    { icon: "shell", label: "Shell" },
+    { icon: "radio", label: "Mesh peer, last seen" },
+    { icon: "pulse", label: "Daemon, drift" },
+    { icon: "commit", label: "Desired config rev" }
+  ]
+  return h.section.class("hosts").attr("aria-label", "Hosts").children(
     h.div.class("label-col").children(
       SectionHeading(h, "hosts", "Hosts"),
-      ...HOST_LABELS.map(({ icon, label }) =>
+      ...hostLabels.map(({ icon, label }) =>
         h.div.class("host-label-row").children(
           h.span.class("row-icon", "tone-muted").children(SectionIcon(h, icon, 14)),
           h.p.class("host-line", "tone-dim").children(label)
@@ -183,7 +185,9 @@ const HostsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =
         h.div.class("host-name").children(HostIcon(h, host.icon, 16), h.h3.children(id)),
         h.p.class("host-line", "tone-dim", "truncate").attr("title", host.role).children(host.role),
         h.p.class("host-line", "mono", "tone-soft").children(compute),
-        h.p.class("host-line", "mono", "tone-ink", "truncate").attr("title", host.paseo?.serverId ?? DASH).children(host.paseo?.serverId ?? DASH),
+        showServerId
+          ? h.p.class("host-line", "mono", "tone-ink", "truncate").attr("title", host.paseo?.serverId ?? DASH).children(host.paseo?.serverId ?? DASH)
+          : null,
         h.p.class("host-line", "mono", "tone-soft", "truncate").attr("title", host.workDir).children(host.workDir),
         h.p.class("host-line", "mono", sh.tone === "alert" && !sleeping ? "tone-alert" : "tone-soft", "truncate")
           .attrs(sh.title === undefined ? {} : { title: sh.title })
@@ -209,6 +213,7 @@ const HostsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =
       )
     })
   )
+}
 
 const ProfilesSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
   const rows = profileRows(s)
@@ -232,76 +237,86 @@ const ProfilesSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>
   )
 }
 
-const RowLabel = (h: H, id: string, meta: string, mono: boolean, title: string) =>
+const RowLabel = (h: H, id: string, meta: string, mono: boolean, title: string, manifestIcon?: string) =>
   h.div.class("label-col", "row-label").children(
-    h.div.class("row-icon").children(RowIcon(h, id)),
+    h.div.class("row-icon").children(RowIcon(h, id, 14, manifestIcon)),
     h.p.class("row-name", "row-id").children(id),
     h.p.class(mono ? "mono" : "small").attr("title", title).children(meta)
   )
 
-const AdeSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("block").attr("aria-label", "ADE").children(
+const AdeSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = adeRows(s)
+  if (rows.length === 0) return null
+  return h.section.class("block").attr("aria-label", "ADE").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "hosts", "ADE")),
-      h.p.class("small").children("Agent Development Environments (paseo, rex) orchestrating hosts and workspaces.")
+      h.p.class("small").children("Agent Development Environments orchestrating hosts and workspaces.")
     ),
-    ...adeRows(s).map((row) =>
+    ...rows.map((row) =>
       h.div.key(`ade-${row.id}`).class("row").children(
-        RowLabel(h, row.id, shortVersion(row.pinned), true, row.pinned),
+        RowLabel(h, row.id, shortVersion(row.pinned), true, row.pinned, row.icon),
         ...hosts.map((entry) => CellText(h, harnessCell(s, entry, row), "cell"))
       )
     )
   )
+}
 
-const HarnessesSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("block").attr("aria-label", "Harnesses").children(
+const HarnessesSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = harnessRows(s)
+  if (rows.length === 0) return null
+  return h.section.class("block").attr("aria-label", "Harnesses").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "harnesses", "Harnesses")),
-      h.p.class("small").children("Coding harnesses (pi, agy, claude, opencode): pinned version and auth state.")
+      h.p.class("small").children("Coding harnesses: pinned version and auth state.")
     ),
-    ...harnessRows(s).map((row) =>
+    ...rows.map((row) =>
       h.div.key(row.id).class("row").children(
-        RowLabel(h, row.id, shortVersion(row.pinned), true, row.pinned),
+        RowLabel(h, row.id, shortVersion(row.pinned), true, row.pinned, row.icon),
         ...hosts.map((entry) => CellText(h, harnessCell(s, entry, row), "cell"))
       )
     )
   )
+}
 
-const ToolsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("block").attr("aria-label", "Harness Tools").children(
+const ToolsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = toolRows(s)
+  if (rows.length === 0) return null
+  return h.section.class("block").attr("aria-label", "Harness Tools").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "config", "Harness Tools")),
       h.p.class("small").children("Dev-loop tools and configs synced across hosts for agent consistency.")
     ),
-    ...toolRows(s).map((row) =>
+    ...rows.map((row) =>
       h.div.key(`tool-${row.id}`).class("row").children(
         RowLabel(h, row.id, row.pinned === "synced" ? "synced" : shortVersion(row.pinned), row.pinned !== "synced", row.pinned),
         ...hosts.map((entry) => CellText(h, harnessCell(s, entry, row), "cell"))
       )
     )
   )
+}
 
-const HarnessConfigSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("block").attr("aria-label", "Harness Config").children(
+const HarnessConfigSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = extensionRows(s)
+  if (rows.length === 0) return null
+  return h.section.class("block").attr("aria-label", "Harness Config").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "pin", "Harness Config")),
       h.p.class("small").children("Hooks, plugins, and extensions loaded into each harness.")
     ),
-    ...extensionRows(s).map((row) =>
+    ...rows.map((row) =>
       h.div.key(`ext-${row.id}`).class("row").children(
         RowLabel(h, row.id, row.kind, false, row.kind),
         ...hosts.map(({ id, host }) => {
           const rev = extensionRev(s, id, row.id)
           return h.div.key(id).class("cell", "glyph-row").children(
-            ...ExtensionIcons(h, row, host.harnesses),
+            ...ExtensionIcons(h, s, row, host.harnesses),
             rev === null ? null : h.p.class("mono", "tone-soft").children(rev)
           )
         })
       )
     )
   )
-
-const MCP_HARNESSES = ["pi", "agy", "claude"] as const
+}
 
 const McpCellView = (h: H, s: FleetSnapshot, { id, host }: HostEntry, row: { readonly id: string; readonly transport: string }) => {
   const status = s.status[id]
@@ -315,7 +330,7 @@ const McpCellView = (h: H, s: FleetSnapshot, { id, host }: HostEntry, row: { rea
   if (server === undefined) {
     return h.div.key(id).class("cell").children(h.p.class("tone-muted").children("-"))
   }
-  const active = MCP_HARNESSES.filter((k) => host.harnesses.includes(k))
+  const active = mcpHarnesses(s).filter((k) => host.harnesses.includes(k))
   const details = active.map((k) => `${k}: ${server.harnesses[k] ?? "missing"}`).join(" · ")
   const title = `${row.transport} · ${details}${server.binOk ? "" : " · binary missing"}`
   return h.div.key(id).class("cell", "mcp-cell").attr("title", title).children(
@@ -327,7 +342,7 @@ const McpCellView = (h: H, s: FleetSnapshot, { id, host }: HostEntry, row: { rea
         ? "is-muted"
         : "is-ok"
       return h.span.key(k).class("mcp-h", cls).attr("title", `${id} · ${k}: ${st}`).children(
-        GlyphIcon(h, k, 13, `${k}: ${st}`)
+        RowIcon(h, k, 13, s.manifest.harness[k]?.icon, `${k}: ${st}`)
       )
     })
   )
@@ -339,7 +354,7 @@ const McpSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => 
   return h.section.class("block").attr("aria-label", "MCP").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "mcp", "MCP")),
-      h.p.class("small").children("Server × host × harness (pi, agy, claude). Red = error or needs auth.")
+      h.p.class("small").children("Server × host × harness. Red = error or needs auth.")
     ),
     ...rows.map((row) =>
       h.div.key(`mcp-${row.id}`).class("row").children(
@@ -350,19 +365,22 @@ const McpSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => 
   )
 }
 
-const ToolchainsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) =>
-  h.section.class("block").attr("aria-label", "Toolchains").children(
+const ToolchainsSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = toolchainRows(s)
+  if (rows.length === 0) return null
+  return h.section.class("block").attr("aria-label", "Toolchains").children(
     h.div.class("block-head").children(
       h.div.class("label-col").children(SectionHeading(h, "toolchains", "Toolchains")),
       h.p.class("small").children("Same compilers, package managers and CLI staples on every host.")
     ),
-    ...toolchainRows(s).map((row) =>
+    ...rows.map((row) =>
       h.div.key(row.id).class("row").children(
         RowLabel(h, row.id, row.pinned === null ? "-" : shortVersion(row.pinned), true, row.pinned ?? "Not present in snapshot"),
         ...hosts.map((entry) => CellText(h, toolchainCell(s, entry, row), "cell"))
       )
     )
   )
+}
 
 const ProjectCellTooltip = (cell: ProjectCell): string => {
   const parts: Array<string> = [cell.host]
@@ -577,7 +595,7 @@ const Rail = (h: H, s: FleetSnapshot) => {
       h.div.class("accounts-grid").children(
         ...read.map((account) =>
           h.div.key(account.id).class("account").children(
-            h.div.class("account-icon").children(GlyphIcon(h, account.glyph, 16)),
+            h.div.class("account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
             h.div.class("account-body").children(
               h.div.class("rail-head").children(
                 h.h3.class("account-name").children(account.service),
