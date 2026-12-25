@@ -14,7 +14,7 @@ pub use git::{
 pub use paseo_plugins::{PluginAction, PluginSyncSummary, reconcile_paseo_plugins};
 pub use probe::{
     DeadboltStatus, ExpectedProject, LocalProbeResult, McpServerStatus, McpStatus, ProjectStatus,
-    ShellStatus, ToolProbeStatus, probe_local_host, probe_mcp, probe_tools,
+    ShellStatus, ToolProbeStatus, probe_local_host, probe_mcp, probe_mcp_for_host, probe_tools,
 };
 pub use sync_local::{LocalSyncReport, reconcile_local_config, sync_tools};
 pub use sync_remote::{
@@ -712,5 +712,161 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("host-a"), "'host-a'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn portable_mcp_sync_and_host_scoped_probing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("portable-mcp");
+        let root = tmp.path();
+        let agents_dir = root.join("agents");
+        let home = root.join("home");
+        let local_bin = home.join(".local/bin");
+        let custom_bin = home.join("bin");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&custom_bin).unwrap();
+
+        // Create synthetic executable binaries in ~/.local/bin and ~/bin.
+        let bare_exe = local_bin.join("acme-bare-mcp");
+        fs::write(&bare_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bare_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tilde_exe = custom_bin.join("acme-tilde-mcp");
+        fs::write(&tilde_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&tilde_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-executable file must fail binOk.
+        let non_exec = custom_bin.join("not-exec-mcp");
+        fs::write(&non_exec, "not executable\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "bare-srv": {
+                    "command": "acme-bare-mcp",
+                    "args": ["mcp", "~/data/store"]
+                },
+                "tilde-srv": {
+                    "command": "~/bin/acme-tilde-mcp",
+                    "args": ["--stdio"]
+                },
+                "host-a-only": {
+                    "hosts": ["host-a"],
+                    "command": "acme-bare-mcp",
+                    "args": ["only-a"]
+                },
+                "bad-perm": {
+                    "command": "~/bin/not-exec-mcp"
+                },
+                "http-srv": {
+                    "url": "https://mcp.acme.example/http"
+                }
+            }
+        });
+        fs::write(
+            agents_dir.join("mcp.json"),
+            serde_json::to_string_pretty(&mcp_json).unwrap(),
+        )
+        .unwrap();
+
+        let fleet_json = serde_json::json!({
+            "harness": {
+                "pi": { "mcpTarget": "~/.pi/agent/mcp.json" },
+                "agy": { "mcpTarget": "~/.gemini/config/mcp_config.json", "mcpFormat": "agy" },
+                "claude": { "mcpTarget": "~/.claude.json", "mcpFormat": "claude" }
+            },
+            "hosts": {
+                "host-a": {
+                    "role": "cockpit",
+                    "workDir": "/tmp/work",
+                    "harnesses": ["pi", "agy", "claude"]
+                },
+                "host-b": {
+                    "role": "worker",
+                    "workDir": "/tmp/work",
+                    "harnesses": ["pi", "agy"]
+                }
+            }
+        });
+        fs::write(
+            agents_dir.join("fleet.json"),
+            serde_json::to_string_pretty(&fleet_json).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-seed ~/.claude.json with a stale server to verify claude is synced on host-a
+        // and completely ignored on host-b (where claude is not in hosts.host-b.harnesses).
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"host-a-only":{"command":"acme-bare-mcp"}}}"#,
+        )
+        .unwrap();
+
+        // Sync as host-a.
+        let rep_a = reconcile_local_config(&agents_dir, &home, &fleet_json, "host-a").unwrap();
+        assert_eq!(rep_a.mcp_synced, 5);
+
+        // Verify pi received a rendered JSON file (not symlink) with expanded paths & stripped "hosts".
+        let pi_mcp_path = home.join(".pi/agent/mcp.json");
+        assert!(
+            !fs::symlink_metadata(&pi_mcp_path).unwrap().file_type().is_symlink(),
+            "pi mcp.json should be rendered when paths/hosts are transformed"
+        );
+        let pi_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pi_mcp_path).unwrap()).unwrap();
+        assert_eq!(
+            pi_val["mcpServers"]["bare-srv"]["command"],
+            bare_exe.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            pi_val["mcpServers"]["bare-srv"]["args"][1],
+            home.join("data/store").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            pi_val["mcpServers"]["tilde-srv"]["command"],
+            tilde_exe.to_string_lossy().as_ref()
+        );
+        assert!(pi_val["mcpServers"]["host-a-only"].get("hosts").is_none());
+
+        // Verify probe on host-a sees all 5 servers and all 3 harnesses.
+        let path_env = format!("{}:/usr/bin:/bin", local_bin.display());
+        let probed_a = probe_mcp_for_host(&home, &agents_dir, "host-a", &path_env);
+        assert!(probed_a.servers["bare-srv"].bin_ok);
+        assert!(probed_a.servers["tilde-srv"].bin_ok);
+        assert!(probed_a.servers["host-a-only"].bin_ok);
+        assert!(!probed_a.servers["bad-perm"].bin_ok);
+        assert!(probed_a.servers["http-srv"].bin_ok);
+        assert!(probed_a.servers["bare-srv"].harnesses.contains_key("claude"));
+        assert!(probed_a.servers["bare-srv"].harnesses.contains_key("pi"));
+        assert!(probed_a.servers["bare-srv"].harnesses.contains_key("agy"));
+
+        // Now sync as host-b: host-a-only must be excluded, and claude must NOT be touched or probed.
+        let claude_before = fs::read_to_string(home.join(".claude.json")).unwrap();
+        let rep_b = reconcile_local_config(&agents_dir, &home, &fleet_json, "host-b").unwrap();
+        assert_eq!(rep_b.mcp_synced, 4);
+        assert_eq!(
+            fs::read_to_string(home.join(".claude.json")).unwrap(),
+            claude_before,
+            "claude config must not be modified on hosts without claude harness"
+        );
+
+        let pi_val_b: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pi_mcp_path).unwrap()).unwrap();
+        assert!(pi_val_b["mcpServers"].get("host-a-only").is_none());
+
+        let probed_b = probe_mcp_for_host(&home, &agents_dir, "host-b", &path_env);
+        assert!(
+            !probed_b.servers.contains_key("host-a-only"),
+            "host-scoped server must not appear on other hosts even if stale in ~/.claude.json"
+        );
+        assert!(
+            !probed_b.servers["bare-srv"].harnesses.contains_key("claude"),
+            "disabled harness must not be reported in probe output"
+        );
+        assert!(probed_b.servers["bare-srv"].bin_ok);
+        assert!(probed_b.servers["tilde-srv"].bin_ok);
+        assert!(!probed_b.servers["bad-perm"].bin_ok);
     }
 }

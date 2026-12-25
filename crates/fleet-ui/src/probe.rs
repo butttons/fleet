@@ -107,9 +107,14 @@ def matches_host_scope(scope, host_name):
         return host_name in scope
     return False
 
-def run(cmd, timeout=4):
+def matches_mcp_host_scope(scope, host_name):
+    if not host_name or scope is None:
+        return True
+    return matches_host_scope(scope, host_name)
+
+def run(cmd, timeout=4, cwd=None):
     try:
-        p = subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout, cwd=cwd)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
@@ -337,9 +342,20 @@ def _load_mcp_names(path):
         return {}
 
 def mcp_status():
-    canonical = _load_mcp_names(AGENTS / "mcp.json")
+    raw_canonical = _load_mcp_names(AGENTS / "mcp.json")
+    canonical = {}
+    excluded_canonical = set()
+    for name, spec in raw_canonical.items():
+        scope = spec.get("hosts") if isinstance(spec, dict) else None
+        if matches_mcp_host_scope(scope, HOST_NAME):
+            canonical[name] = spec
+        else:
+            excluded_canonical.add(name)
+
     harness_cfgs = {}
     for hname, hspec in sorted((HARNESS_CFG or {}).items()):
+        if HOST_HARNESSES and hname not in HOST_HARNESSES:
+            continue
         if not isinstance(hspec, dict):
             continue
         target = hspec.get("mcpTarget")
@@ -348,7 +364,9 @@ def mcp_status():
 
     all_names = set(canonical.keys())
     for hmap in harness_cfgs.values():
-        all_names.update(hmap.keys())
+        for k in hmap.keys():
+            if k not in excluded_canonical:
+                all_names.add(k)
     all_names = sorted(all_names)
 
     servers = {}
@@ -368,8 +386,9 @@ def mcp_status():
             cmd = spec.get("command", "") if isinstance(spec, dict) else ""
             if not cmd:
                 bin_ok = False
-            elif "/" in cmd:
-                bin_ok = os.path.exists(cmd)
+            elif cmd == "~" or cmd.startswith("~/") or "/" in cmd:
+                expanded = os.path.expanduser(cmd)
+                bin_ok = os.path.isfile(expanded) and os.access(expanded, os.X_OK)
             else:
                 bin_ok = shutil.which(cmd, path=ENV["PATH"]) is not None
         harnesses = {}
@@ -426,7 +445,7 @@ def mcp_status():
         claude_exe = shutil.which("claude", path=ENV["PATH"])
         if not (claude_exe and claude_cfg):
             return
-        rc, out, _ = run([claude_exe, "mcp", "list"], timeout=8)
+        rc, out, _ = run([claude_exe, "mcp", "list"], timeout=8, cwd=str(HOME))
         if rc == 0 and out:
             for line in out.splitlines():
                 if ":" not in line or line.startswith("Checking "):
@@ -636,3 +655,110 @@ print(json.dumps(bundle))
 
 pub static COMBINED_PROBE_SCRIPT: LazyLock<String> =
     LazyLock::new(|| PROBE_SCRIPT.replacen("print(json.dumps(result))", COMBINED_EXTRA, 1));
+
+#[cfg(test)]
+mod tests {
+    use super::PROBE_SCRIPT;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn python_probe_mcp_portable_paths_host_scope_and_harnesses() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "fleet-ui-probe-{}-{nonce}",
+            std::process::id()
+        ));
+        let agents = home.join(".agents");
+        let local_bin = home.join(".local/bin");
+        let custom_bin = home.join("bin");
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&custom_bin).unwrap();
+
+        let bare_exe = local_bin.join("acme-bare-mcp");
+        fs::write(&bare_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bare_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tilde_exe = custom_bin.join("acme-tilde-mcp");
+        fs::write(&tilde_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&tilde_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            agents.join("mcp.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "bare-srv": { "command": "acme-bare-mcp", "args": ["mcp"] },
+                    "tilde-srv": { "command": "~/bin/acme-tilde-mcp" },
+                    "host-a-only": { "hosts": ["host-a"], "command": "acme-bare-mcp" },
+                    "missing-srv": { "command": "nonexistent-acme-mcp-bin" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Seed harness configs including claude on disk.
+        let pi_dir = home.join(".pi/agent");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(
+            pi_dir.join("mcp.json"),
+            r#"{"mcpServers":{"bare-srv":{"command":"acme-bare-mcp"},"tilde-srv":{"command":"~/bin/acme-tilde-mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"bare-srv":{"command":"acme-bare-mcp"},"host-a-only":{"command":"acme-bare-mcp"}}}"#,
+        )
+        .unwrap();
+
+        let req = json!({
+            "host_name": "host-b",
+            "host_harnesses": ["pi"],
+            "all_harnesses": ["pi", "claude"],
+            "versions": {},
+            "harness": {
+                "pi": { "mcpTarget": "~/.pi/agent/mcp.json" },
+                "claude": { "mcpTarget": "~/.claude.json" }
+            },
+            "tools": {}
+        })
+        .to_string();
+
+        let out = Command::new("python3")
+            .args(["-c", PROBE_SCRIPT, &req])
+            .env("HOME", &home)
+            .output()
+            .expect("run python3 probe");
+        assert!(
+            out.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let parsed: Value =
+            serde_json::from_slice(&out.stdout).expect("parse probe stdout json");
+        let servers = parsed["mcp"]["servers"].as_object().expect("mcp.servers");
+
+        assert_eq!(servers["bare-srv"]["binOk"], true);
+        assert_eq!(servers["tilde-srv"]["binOk"], true);
+        assert_eq!(servers["missing-srv"]["binOk"], false);
+        assert!(
+            !servers.contains_key("host-a-only"),
+            "host-scoped server must be omitted on host-b"
+        );
+        assert!(
+            servers["bare-srv"]["harnesses"].get("claude").is_none(),
+            "claude must not be probed/reported when not in host_harnesses"
+        );
+        assert!(servers["bare-srv"]["harnesses"].get("pi").is_some());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+}

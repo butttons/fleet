@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::git::run_cmd_timeout;
-use crate::probe::find_executable;
+use crate::probe::{augmented_path, find_executable};
 
 /// Summary returned by [`reconcile_local_config`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +51,14 @@ pub fn reconcile_local_config(
         .get("profiles")
         .and_then(Value::as_object);
 
-    report.mcp_synced = sync_mcp(agents_dir, home_dir, host_cfg, harness_cfg, &mut report.warnings);
+    report.mcp_synced = sync_mcp(
+        agents_dir,
+        home_dir,
+        host_name,
+        host_cfg,
+        harness_cfg,
+        &mut report.warnings,
+    );
     report.skills_linked = sync_skills(agents_dir, home_dir, host_cfg, harness_cfg, &mut report.warnings);
     report.instructions_ok = sync_instructions(agents_dir, home_dir, host_cfg, harness_cfg, &mut report.warnings);
     report.profiles_synced = sync_paseo_profiles(home_dir, host_cfg, harness_cfg, profiles_cfg, &mut report.warnings);
@@ -61,13 +68,7 @@ pub fn reconcile_local_config(
 }
 
 fn expand_home(raw: &str, home_dir: &Path) -> PathBuf {
-    if raw == "~" {
-        return home_dir.to_path_buf();
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home_dir.join(rest);
-    }
-    PathBuf::from(raw)
+    fleet_core::expand_home_path(raw, home_dir)
 }
 
 fn get_obj<'a>(parent: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a Map<String, Value>> {
@@ -426,9 +427,72 @@ fn sync_paseo_profiles(
     count
 }
 
+fn host_declares_harnesses(host_cfg: &Map<String, Value>) -> bool {
+    host_cfg
+        .get("harnesses")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn render_mcp_command(cmd: &str, home_dir: &Path, path_env: &str) -> String {
+    if cmd == "~" || cmd.starts_with("~/") {
+        return expand_home(cmd, home_dir).to_string_lossy().into_owned();
+    }
+    if !cmd.is_empty()
+        && !cmd.contains('/')
+        && let Some(resolved) = find_executable(cmd, path_env)
+    {
+        return resolved.to_string_lossy().into_owned();
+    }
+    cmd.to_string()
+}
+
+fn render_mcp_server_entry(
+    cfg: &Map<String, Value>,
+    home_dir: &Path,
+    path_env: &str,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in cfg {
+        if k == "hosts" {
+            continue;
+        }
+        if k == "command"
+            && let Some(cmd) = v.as_str()
+        {
+            out.insert(
+                k.clone(),
+                Value::String(render_mcp_command(cmd, home_dir, path_env)),
+            );
+            continue;
+        }
+        if k == "args"
+            && let Some(arr) = v.as_array()
+        {
+            let mapped: Vec<Value> = arr
+                .iter()
+                .map(|item| {
+                    if let Some(s) = item.as_str()
+                        && (s == "~" || s.starts_with("~/"))
+                    {
+                        Value::String(expand_home(s, home_dir).to_string_lossy().into_owned())
+                    } else {
+                        item.clone()
+                    }
+                })
+                .collect();
+            out.insert(k.clone(), Value::Array(mapped));
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 fn sync_mcp(
     agents_dir: &Path,
     home_dir: &Path,
+    host_name: &str,
     host_cfg: &Map<String, Value>,
     harness_cfg: Option<&Map<String, Value>>,
     warnings: &mut Vec<String>,
@@ -442,7 +506,7 @@ fn sync_mcp(
         }
     };
 
-    let servers = match raw.get("mcpServers").and_then(Value::as_object) {
+    let raw_servers = match raw.get("mcpServers").and_then(Value::as_object) {
         Some(s) => s,
         None => {
             warnings.push(format!("mcp: {} has no mcpServers object", canonical_mcp.display()));
@@ -450,10 +514,30 @@ fn sync_mcp(
         }
     };
 
+    let path_env = augmented_path(home_dir);
+    let mut servers = Map::new();
+    for (name, cfg_val) in raw_servers {
+        let hosts_scope = cfg_val.as_object().and_then(|o| o.get("hosts"));
+        if !fleet_core::matches_mcp_host_scope(hosts_scope, host_name) {
+            continue;
+        }
+        let rendered = match cfg_val.as_object() {
+            Some(obj) => Value::Object(render_mcp_server_entry(obj, home_dir, &path_env)),
+            None => cfg_val.clone(),
+        };
+        servers.insert(name.clone(), rendered);
+    }
+
+    let needs_rendered_file = &servers != raw_servers;
+    let filter_harnesses = host_declares_harnesses(host_cfg);
+
     if let Some(harnesses) = harness_cfg {
         let mut keys: Vec<&String> = harnesses.keys().collect();
         keys.sort();
         for key in keys {
+            if filter_harnesses && !host_has_harness(host_cfg, key) {
+                continue;
+            }
             let h_obj = harnesses.get(key).and_then(Value::as_object);
             let Some(mcp_target) = get_str(h_obj, "mcpTarget").filter(|s| !s.is_empty()) else {
                 continue;
@@ -469,7 +553,7 @@ fn sync_mcp(
             match format {
                 "agy" => {
                     let mut agy_servers = Map::new();
-                    for (name, cfg_val) in servers {
+                    for (name, cfg_val) in &servers {
                         let mut entry = Map::new();
                         entry.insert("disabled".to_string(), Value::Bool(false));
                         if let Some(cfg) = cfg_val.as_object() {
@@ -495,7 +579,7 @@ fn sync_mcp(
                 "claude" => {
                     if let Some(mut claude_data) = read_json_object(&dest) {
                         let mut claude_servers = Map::new();
-                        for (name, cfg_val) in servers {
+                        for (name, cfg_val) in &servers {
                             let mut entry = Map::new();
                             if let Some(cfg) = cfg_val.as_object() {
                                 if let Some(url_val) = cfg.get("url") {
@@ -527,7 +611,13 @@ fn sync_mcp(
                     }
                 }
                 _ => {
-                    if let Err(err) = ensure_symlink(&dest, &canonical_mcp) {
+                    if needs_rendered_file {
+                        let mut root = Map::new();
+                        root.insert("mcpServers".to_string(), Value::Object(servers.clone()));
+                        if let Err(err) = write_json_atomic(&dest, &Value::Object(root)) {
+                            warnings.push(format!("mcp ({key}): {err}"));
+                        }
+                    } else if let Err(err) = ensure_symlink(&dest, &canonical_mcp) {
                         warnings.push(format!("mcp ({key}): {err}"));
                     }
                 }
@@ -537,7 +627,13 @@ fn sync_mcp(
 
     if host_pi_roam(host_cfg) {
         let roam_link = home_dir.join(".config").join("pi").join("mcp.json");
-        if let Err(err) = ensure_symlink(&roam_link, &canonical_mcp) {
+        if needs_rendered_file {
+            let mut root = Map::new();
+            root.insert("mcpServers".to_string(), Value::Object(servers.clone()));
+            if let Err(err) = write_json_atomic(&roam_link, &Value::Object(root)) {
+                warnings.push(format!("mcp (pi-roam): {err}"));
+            }
+        } else if let Err(err) = ensure_symlink(&roam_link, &canonical_mcp) {
             warnings.push(format!("mcp (pi-roam): {err}"));
         }
     }
