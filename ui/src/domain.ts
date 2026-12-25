@@ -68,6 +68,24 @@ export interface ToolManifest {
   files: ToolFileManifest[]
 }
 
+export interface HookProjection {
+  id: string
+  harness: string
+  name?: string
+  event: string
+  matcher?: string
+  command: string
+  commandLabel: string
+  target: string
+}
+
+export interface HostHookStatus {
+  target: string
+  status: string
+  detail?: string
+  commands?: Record<string, string>
+}
+
 export interface HostStatus {
   error?: string
   os?: string
@@ -89,6 +107,7 @@ export interface HostStatus {
       harnesses: Record<string, string>
     }>
   }
+  hooks?: Record<string, HostHookStatus>
   tools?: Record<string, { status: string; detail?: string }>
   drift?: string[]
 }
@@ -155,6 +174,7 @@ export interface FleetSnapshot {
   }
   status: Record<string, HostStatus>
   usage: Record<string, HostUsage>
+  hooks?: ReadonlyArray<HookProjection>
   projects: Record<string, Record<string, ProjectState>>
   projectMeta?: Record<string, Record<string, ProjectGitMeta>>
   doctor: string[]

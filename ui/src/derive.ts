@@ -1,5 +1,5 @@
 /** Pure view-model: everything the views show, derived from one snapshot and the active host group. */
-import type { Account, FleetSnapshot, Host, Project, ProjectGitMeta, ProjectState, UsageWindow } from "./domain.ts"
+import type { Account, FleetSnapshot, HookProjection, Host, Project, ProjectGitMeta, ProjectState, UsageWindow } from "./domain.ts"
 import { type GlyphName, glyphs } from "./glyphs.ts"
 
 export const ALL = "all"
@@ -475,6 +475,54 @@ export const toolchainSummary = (s: FleetSnapshot): string => {
   return allMatch ? (hosts.length === 1 ? "All ok" : `Same on all ${hosts.length} hosts`) : "Drift detected"
 }
 
+// ── Hooks (projected from fleet.json by backend snapshot) ───────────────────
+
+export const hookRows = (s: FleetSnapshot): ReadonlyArray<HookProjection> =>
+  s.hooks ?? []
+
+export const shortTarget = (target: string): string => {
+  if (!target) return ""
+  const parts = target.split("/")
+  return parts.length <= 2 ? target : `…/${parts.slice(-2).join("/")}`
+}
+
+export const hookCell = (s: FleetSnapshot, { id, host }: HostEntry, row: HookProjection): Cell => {
+  if (!host.harnesses.includes(row.harness)) {
+    return { text: "-", tone: "muted", title: `${row.harness} not enabled on ${id}` }
+  }
+  const status = s.status[id]
+  if (status === undefined) return { text: "-", tone: "muted" }
+  if (isSleeping(s, id)) return { text: "-", tone: "muted", title: "sleeping" }
+  if (status.error !== undefined) return { text: "unreachable", tone: "muted", title: status.error }
+  const hs = status.hooks?.[row.harness]
+  if (hs === undefined) return { text: "pending", tone: "muted", title: row.target }
+  const cmdState = hs.commands?.[row.command]
+  if (cmdState === "ok") {
+    return { text: "ok", tone: "ink", title: `${row.target} · ${row.command}` }
+  }
+  if (cmdState === "missing") {
+    const label = hs.status === "missing" ? "missing" : "drifted"
+    return { text: label, tone: "alert", title: `${row.target} · ${hs.detail ?? row.command}` }
+  }
+  if (hs.status === "ok") {
+    return { text: "ok", tone: "ink", title: `${row.target} · ${row.command}` }
+  }
+  return { text: hs.status, tone: "alert", title: `${row.target} · ${hs.detail ?? row.command}` }
+}
+
+export const hooksSummary = (s: FleetSnapshot): string => {
+  const rows = hookRows(s)
+  if (rows.length === 0) return "None configured"
+  const hosts = allHosts(s)
+  let issues = 0
+  for (const row of rows) {
+    for (const h of hosts) {
+      if (hookCell(s, h, row).tone === "alert") issues += 1
+    }
+  }
+  return issues === 0 ? `${rows.length} hook${rows.length === 1 ? "" : "s"} ok` : `${issues} alert${issues === 1 ? "" : "s"}`
+}
+
 // ── MCP (100% manifest-driven) ─────────────────────────────────────────────
 
 export const mcpHarnesses = (s: FleetSnapshot): ReadonlyArray<string> =>
@@ -573,6 +621,21 @@ export const toolConfigCell = (s: FleetSnapshot, { id }: HostEntry, row: ToolCon
   const title = info.detail ? `${row.target} · ${info.detail}` : row.target
   if (info.status === "ok") return { text: "ok", tone: "ink", title }
   return { text: info.status, tone: "alert", title }
+}
+
+export const toolsOverviewSummary = (s: FleetSnapshot): { readonly text: string; readonly hasAlert: boolean } => {
+  const rows = toolRows(s)
+  if (rows.length === 0) return { text: "None configured", hasAlert: false }
+  const hosts = allHosts(s)
+  let issues = 0
+  for (const row of rows) {
+    for (const h of hosts) {
+      if (harnessCell(s, h, row).tone === "alert") issues += 1
+    }
+  }
+  return issues === 0
+    ? { text: `${rows.length} tools ok`, hasAlert: false }
+    : { text: `${issues} alert${issues === 1 ? "" : "s"}`, hasAlert: true }
 }
 
 export const toolConfigSummary = (s: FleetSnapshot): string => {

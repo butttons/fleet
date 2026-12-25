@@ -487,6 +487,132 @@ def eas_auth():
         pass
     return "no"
 
+def _extract_hook_commands(val):
+    cmds = []
+    if not isinstance(val, list):
+        return cmds
+    for entry in val:
+        if not isinstance(entry, dict):
+            continue
+        inner = entry.get("hooks")
+        if isinstance(inner, list):
+            for h in inner:
+                if isinstance(h, dict):
+                    cmd = h.get("command")
+                    if isinstance(cmd, str) and cmd.strip():
+                        cmds.append(cmd.strip())
+        elif isinstance(entry.get("command"), str) and entry["command"].strip():
+            cmds.append(entry["command"].strip())
+    return cmds
+
+def _collect_desired_hooks(hooks_obj, use_settings_target):
+    items = []
+    if not isinstance(hooks_obj, dict):
+        return items
+    for hk, hv in hooks_obj.items():
+        if isinstance(hv, list):
+            for cmd in _extract_hook_commands(hv):
+                items.append(("settings" if use_settings_target else "root", "", hk, cmd))
+        elif isinstance(hv, dict):
+            for ev, ev_val in hv.items():
+                if isinstance(ev_val, list):
+                    for cmd in _extract_hook_commands(ev_val):
+                        if hk == "hooks":
+                            items.append(("nested", "", ev, cmd))
+                        else:
+                            items.append(("named", hk, ev, cmd))
+    return items
+
+def _present_commands_for_hook(data, shape, name, event):
+    if not isinstance(data, dict):
+        return set()
+    if shape == "settings":
+        container = data.get("hooks")
+        arr = container.get(event) if isinstance(container, dict) else None
+    elif shape == "nested":
+        container = data.get("hooks")
+        arr = container.get(event) if isinstance(container, dict) else None
+    elif shape == "named":
+        container = data.get(name)
+        arr = container.get(event) if isinstance(container, dict) else None
+    else:
+        arr = data.get(event)
+    return set(_extract_hook_commands(arr))
+
+def hooks_status():
+    out = {}
+    if not isinstance(HARNESS_CFG, dict):
+        return out
+    for hname, hspec in sorted(HARNESS_CFG.items()):
+        if HOST_HARNESSES and hname not in HOST_HARNESSES:
+            continue
+        if not isinstance(hspec, dict):
+            continue
+        hooks_obj = hspec.get("hooks")
+        if not isinstance(hooks_obj, dict) or not hooks_obj:
+            continue
+        hooks_target = hspec.get("hooksTarget")
+        settings_target = hspec.get("settingsTarget")
+        if isinstance(hooks_target, str) and hooks_target.strip():
+            target = hooks_target.strip()
+            use_settings = False
+        elif isinstance(settings_target, str) and settings_target.strip():
+            target = settings_target.strip()
+            use_settings = True
+        else:
+            continue
+        desired = _collect_desired_hooks(hooks_obj, use_settings)
+        if not desired:
+            continue
+        dest = Path(os.path.expanduser(target))
+        if not dest.is_file():
+            out[hname] = {
+                "target": target,
+                "status": "missing",
+                "detail": target,
+                "commands": {cmd: "missing" for (_, _, _, cmd) in desired},
+            }
+            continue
+        try:
+            data = json.loads(dest.read_text())
+        except Exception:
+            out[hname] = {
+                "target": target,
+                "status": "drifted",
+                "detail": "invalid json",
+                "commands": {cmd: "missing" for (_, _, _, cmd) in desired},
+            }
+            continue
+        if not isinstance(data, dict):
+            out[hname] = {
+                "target": target,
+                "status": "drifted",
+                "detail": "invalid json",
+                "commands": {cmd: "missing" for (_, _, _, cmd) in desired},
+            }
+            continue
+        cmd_states = {}
+        missing_count = 0
+        for (shape, name, event, cmd) in desired:
+            present = _present_commands_for_hook(data, shape, name, event)
+            expanded_cmd = os.path.expanduser(cmd)
+            if cmd.startswith("~/"):
+                expanded_cmd = str(HOME / cmd[2:])
+            if cmd in present or expanded_cmd in present:
+                cmd_states[cmd] = "ok"
+            else:
+                cmd_states[cmd] = "missing"
+                missing_count += 1
+        entry = {
+            "target": target,
+            "status": "ok" if missing_count == 0 else "drifted",
+            "commands": cmd_states,
+        }
+        if missing_count > 0:
+            entry["detail"] = f"missing {missing_count}/{len(desired)} hooks"
+        out[hname] = entry
+    return out
+
 def tools_status():
     out = {}
     tools = TOOLS_CFG or {}
@@ -581,6 +707,7 @@ result = {
     },
     "deadbolt": deadbolt_status(),
     "mcp": mcp_status(),
+    "hooks": hooks_status(),
     "tools": tools_status(),
     "drift": check_drift(),
 }
@@ -758,6 +885,116 @@ mod tests {
             "claude must not be probed/reported when not in host_harnesses"
         );
         assert!(servers["bare-srv"]["harnesses"].get("pi").is_some());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn python_probe_hooks_status_detects_ok_missing_and_drifted() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "fleet-ui-probe-hooks-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(home.join(".agent-a")).unwrap();
+        fs::create_dir_all(home.join(".agent-b")).unwrap();
+
+        let expanded = home.join(".local/bin/acme-pretool");
+        fs::write(
+            home.join(".agent-a/hooks.json"),
+            serde_json::to_string(&json!({
+                "auto-detach": {
+                    "PreToolUse": [
+                        { "matcher": "run_command", "hooks": [{ "type": "command", "command": expanded.to_string_lossy() }] }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // agent-b settings.json exists but lacks SessionStart hook
+        fs::write(
+            home.join(".agent-b/settings.json"),
+            serde_json::to_string(&json!({
+                "hooks": {
+                    "PreToolUse": [
+                        { "matcher": "Bash", "hooks": [{ "type": "command", "command": "~/.local/bin/acme-pretool" }] }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let req = json!({
+            "host_name": "host-a",
+            "host_harnesses": ["agent-a", "agent-b", "agent-c"],
+            "all_harnesses": ["agent-a", "agent-b", "agent-c"],
+            "versions": {},
+            "harness": {
+                "agent-a": {
+                    "hooksTarget": "~/.agent-a/hooks.json",
+                    "hooks": {
+                        "auto-detach": {
+                            "PreToolUse": [
+                                { "matcher": "run_command", "hooks": [{ "type": "command", "command": "~/.local/bin/acme-pretool" }] }
+                            ]
+                        }
+                    }
+                },
+                "agent-b": {
+                    "settingsTarget": "~/.agent-b/settings.json",
+                    "hooks": {
+                        "PreToolUse": [
+                            { "matcher": "Bash", "hooks": [{ "type": "command", "command": "~/.local/bin/acme-pretool" }] }
+                        ],
+                        "SessionStart": [
+                            { "hooks": [{ "type": "command", "command": "acme-start" }] }
+                        ]
+                    }
+                },
+                "agent-c": {
+                    "hooksTarget": "~/.agent-c/hooks.json",
+                    "hooks": {
+                        "hooks": {
+                            "Stop": [
+                                { "hooks": [{ "type": "command", "command": "acme-stop" }] }
+                            ]
+                        }
+                    }
+                }
+            },
+            "tools": {}
+        })
+        .to_string();
+
+        let out = Command::new("python3")
+            .args(["-c", PROBE_SCRIPT, &req])
+            .env("HOME", &home)
+            .output()
+            .expect("run python3 probe");
+        assert!(
+            out.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse probe stdout json");
+        let hooks = parsed["hooks"].as_object().expect("hooks map");
+
+        assert_eq!(hooks["agent-a"]["status"], "ok");
+        assert_eq!(hooks["agent-a"]["commands"]["~/.local/bin/acme-pretool"], "ok");
+
+        assert_eq!(hooks["agent-b"]["status"], "drifted");
+        assert_eq!(hooks["agent-b"]["commands"]["~/.local/bin/acme-pretool"], "ok");
+        assert_eq!(hooks["agent-b"]["commands"]["acme-start"], "missing");
+
+        assert_eq!(hooks["agent-c"]["status"], "missing");
+        assert_eq!(hooks["agent-c"]["commands"]["acme-stop"], "missing");
 
         let _ = fs::remove_dir_all(&home);
     }

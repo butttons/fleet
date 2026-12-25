@@ -13,6 +13,9 @@ import {
   type HostEntry,
   harnessCell,
   harnessRows,
+  hookCell,
+  hookRows,
+  hooksSummary,
   hostCompute,
   hostProjectTotals,
   isSleeping,
@@ -29,6 +32,7 @@ import {
   repoLinks,
   shellCell,
   shortAge,
+  shortTarget,
   shortVersion,
   toolchainCell,
   toolchainRows,
@@ -315,6 +319,36 @@ const HarnessConfigSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostE
             rev === null ? null : h.p.class("mono", "tone-soft").children(rev)
           )
         })
+      )
+    )
+  )
+}
+
+const HooksSection = (h: H, s: FleetSnapshot, hosts: ReadonlyArray<HostEntry>) => {
+  const rows = hookRows(s)
+  if (rows.length === 0) return null
+  const summary = hooksSummary(s)
+  return h.section.class("block").attr("aria-label", "Hooks").children(
+    h.div.class("block-head").children(
+      h.div.class("label-col").children(SectionHeading(h, "pin", "Hooks")),
+      h.p.class("small", summary.includes("alert") && "tone-alert").children(summary)
+    ),
+    ...rows.map((row) =>
+      h.div.key(`hook-${row.id}`).class("row", "hook-row").children(
+        h.div.class("label-col", "hook-label").children(
+          h.div.class("hook-head").children(
+            h.div.class("row-icon").children(RowIcon(h, row.harness, 14, s.manifest.harness[row.harness]?.icon, row.harness)),
+            h.p.class("row-name", "truncate").attr("title", row.name ? `${row.harness} · ${row.name} · ${row.event}` : `${row.harness} · ${row.event}`).children(
+              row.name ? `${row.name} · ${row.event}` : row.event
+            ),
+            row.matcher === undefined ? null : h.span.class("hook-matcher", "mono").attr("title", `matcher: ${row.matcher}`).children(row.matcher)
+          ),
+          h.div.class("hook-meta").children(
+            h.span.class("mono", "hook-cmd", "truncate").attr("title", row.command).children(row.commandLabel),
+            row.target ? h.span.class("small", "tone-muted", "truncate").attr("title", row.target).children(shortTarget(row.target)) : null
+          )
+        ),
+        ...hosts.map((entry) => CellText(h, hookCell(s, entry, row), "cell"))
       )
     )
   )
@@ -641,6 +675,7 @@ export const Desktop = (
         HarnessesSection(h, s, hosts),
         ToolsSection(h, s, hosts),
         HarnessConfigSection(h, s, hosts),
+        HooksSection(h, s, hosts),
         McpSection(h, s, hosts),
         ToolchainsSection(h, s, hosts),
         ProjectsSection(h, s, group, hosts)

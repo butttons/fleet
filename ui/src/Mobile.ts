@@ -16,6 +16,9 @@ import {
   harnessCell,
   harnessMarkIds,
   harnessRows,
+  hookCell,
+  hookRows,
+  hooksSummary,
   hostCompute,
   isSignedOut,
   isSleeping,
@@ -31,10 +34,12 @@ import {
   projectTotals,
   shellCell,
   shortIdentity,
+  shortTarget,
   shortVersion,
   toolchainRows,
   toolchainSummary,
   toolRows,
+  toolsOverviewSummary,
   visibleHosts
 } from "./derive.ts"
 import type { FleetSnapshot } from "./domain.ts"
@@ -147,6 +152,48 @@ const Overview = (h: H, s: FleetSnapshot) => {
         )
       })
     ),
+    (() => {
+      const rows = toolRows(s)
+      if (rows.length === 0) return null
+      const summary = toolsOverviewSummary(s)
+      return h.section.key("overview-tools").class("m-section").children(
+        h.div.class("m-head").children(
+          h.div.class("m-head-title").children(SectionIcon(h, "config", 16), h.h2.children("Tools")),
+          h.p.class("small", summary.hasAlert && "tone-alert").children(summary.text)
+        ),
+        h.div.class("m-dot-head-row").children(
+          h.span.class("small", "tone-muted").children("Tool"),
+          HostIconHeader(h, hosts)
+        ),
+        ...rows.map((row) => {
+          const alerts = hosts
+            .map((entry) => ({ host: entry.id, cell: harnessCell(s, entry, row) }))
+            .filter(({ cell }) => cell.tone === "alert")
+          return h.div.key(`ov-tool-${row.id}`).class("m-mcp-item").children(
+            h.div.class("m-harness-row", "m-tool-row").children(
+              h.div.class("row-icon").children(RowIcon(h, row.id)),
+              h.p.class("m-harness-name", "truncate").children(row.id),
+              h.p.class(row.pinned === "synced" ? "small" : "mono", "m-tool-version", "truncate").children(
+                row.pinned === "synced" ? "synced" : shortVersion(row.pinned)
+              ),
+              h.div.class("host-dots", "m-mcp-dots").attrs({ role: "group", "aria-label": `${row.id} across hosts` }).children(
+                ...hosts.map((entry) => {
+                  const c = harnessCell(s, entry, row)
+                  const cls = c.tone === "alert" ? "is-miss" : c.tone === "ink" ? "is-ok" : ""
+                  return h.span.key(entry.id).class("host-dot", cls).attr("title", `${entry.id}: ${c.title ?? c.text}`)
+                })
+              )
+            ),
+            alerts.length === 0
+              ? null
+              : h.p.class("small", "m-mcp-alert").children(
+                alerts.map(({ host, cell }) => `${host}: ${cell.text}`).join(" · ")
+              )
+          )
+        }),
+        h.p.class("small", "m-mcp-legend").children(`Dots: ${hosts.map(({ id }) => id).join(", ")}`)
+      )
+    })(),
     h.section.key("activity").class("m-section").children(
       h.div.class("m-head").children(
         h.div.class("m-head-title").children(SectionIcon(h, "mesh", 16), h.h2.children("Mesh activity")),
@@ -374,6 +421,53 @@ const HarnessesTab = (h: H, s: FleetSnapshot) => {
         )
       )
     ),
+    (() => {
+      const rows = hookRows(s)
+      if (rows.length === 0) return null
+      const summary = hooksSummary(s)
+      const hasAlert = summary.includes("alert")
+      return h.section.key("hooks").class("m-section").children(
+        h.div.class("m-head").children(
+          h.div.class("m-head-title").children(SectionIcon(h, "pin", 16), h.h2.children("Hooks")),
+          h.p.class("small", hasAlert && "tone-alert").children(summary)
+        ),
+        h.div.class("m-dot-head-row").children(
+          h.span.class("small", "tone-muted").children("Hook"),
+          HostIconHeader(h, hosts)
+        ),
+        ...rows.map((row) => {
+          const alerts = hosts
+            .map((entry) => ({ host: entry.id, cell: hookCell(s, entry, row) }))
+            .filter(({ cell }) => cell.tone === "alert")
+          return h.div.key(`hook-${row.id}`).class("m-hook").children(
+            h.div.class("m-hook-head").children(
+              h.div.class("row-icon").children(RowIcon(h, row.harness, 14, s.manifest.harness[row.harness]?.icon, row.harness)),
+              h.div.class("m-hook-title").children(
+                h.p.class("m-hook-name", "truncate").children(row.name ? `${row.name} · ${row.event}` : row.event),
+                row.matcher === undefined ? null : h.span.class("hook-matcher", "mono").children(row.matcher)
+              ),
+              h.div.class("host-dots", "m-mcp-dots").attrs({ role: "group", "aria-label": `${row.event} across hosts` }).children(
+                ...hosts.map((entry) => {
+                  const c = hookCell(s, entry, row)
+                  const cls = c.tone === "alert" ? "is-miss" : c.tone === "ink" ? "is-ok" : ""
+                  return h.span.key(entry.id).class("host-dot", cls).attr("title", `${entry.id}: ${c.title ?? c.text}`)
+                })
+              )
+            ),
+            h.div.class("m-hook-meta").children(
+              h.span.class("mono", "hook-cmd", "truncate").attr("title", row.command).children(row.commandLabel),
+              row.target ? h.span.class("small", "tone-muted", "truncate").attr("title", row.target).children(shortTarget(row.target)) : null
+            ),
+            alerts.length === 0
+              ? null
+              : h.p.class("small", "m-mcp-alert").children(
+                alerts.map(({ host, cell }) => `${host}: ${cell.text}`).join(" · ")
+              )
+          )
+        }),
+        h.p.class("small", "m-mcp-legend").children(`Dots: ${hosts.map(({ id }) => id).join(", ")}`)
+      )
+    })(),
     (() => {
       const rows = mcpRows(s)
       if (rows.length === 0) return null
