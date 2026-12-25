@@ -1214,6 +1214,7 @@ pub fn probe_local_host(
         ("cf", &["--version"][..]),
         ("jq", &["--version"][..]),
         ("playwright-cli", &["--version"][..]),
+        ("biome", &["--version"][..]),
         ("obi", &["--version"][..]),
         ("eas", &["--version"][..]),
     ] {

@@ -479,6 +479,7 @@ result = {
         "cf": first_version("cf"),
         "jq": first_version("jq"),
         "playwright-cli": first_version("playwright-cli"),
+        "biome": first_version("biome"),
         "obi": first_version("obi"),
         "eas": first_version("eas"),
     },
