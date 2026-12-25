@@ -360,7 +360,7 @@ export const extensionRev = (s: FleetSnapshot, hostId: string, extId: string): s
 
 // ── Toolchains ──────────────────────────────────────────────────────────────
 
-export const TOOLCHAINS = ["gh", "node", "python3", "rustc", "go", "pnpm", "bun", "uv", "cf", "playwright-cli", "jq", "rg", "fd", "tmux", "sqlite3"] as const
+export const TOOLCHAINS = ["gh", "node", "python3", "rustc", "go", "pnpm", "bun", "uv", "cf", "playwright-cli", "biome", "jq", "rg", "fd", "tmux", "sqlite3"] as const
 export type ToolchainId = (typeof TOOLCHAINS)[number]
 
 export interface ToolchainRow {
