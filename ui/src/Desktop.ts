@@ -37,7 +37,7 @@ import {
 } from "./derive.ts"
 import type { FleetSnapshot, ProjectPR } from "./domain.ts"
 import type { GlyphName } from "./glyphs.ts"
-import { Message } from "./message.ts"
+import { Message, type Theme } from "./message.ts"
 import {
   alertCount,
   AppIcon,
@@ -58,6 +58,7 @@ import {
   RefreshIcon,
   RowIcon,
   SectionIcon,
+  ThemeToggle,
   UnreadAccount,
   ViewSwitch,
   VisibilityBadge,
@@ -66,7 +67,7 @@ import {
 
 const MESH_COL = 210
 
-const TopBar = (h: H, s: FleetSnapshot, group: string, freshness: Freshness, refreshing: boolean) => {
+const TopBar = (h: H, s: FleetSnapshot, group: string, freshness: Freshness, refreshing: boolean, theme: Theme) => {
   const mesh = meshSummary(s)
   return h.header.class("topbar").children(
     h.div.class("topbar-state").children(
@@ -92,7 +93,8 @@ const TopBar = (h: H, s: FleetSnapshot, group: string, freshness: Freshness, ref
           .attrs({ type: "button", "aria-label": "Refresh", title: "Refresh" })
           .on("click", Message.ClickedRefresh())
           .children(RefreshIcon(h))
-      )
+      ),
+      ThemeToggle(h, theme)
     )
   )
 }
@@ -120,15 +122,15 @@ const Mesh = (h: H, hosts: ReadonlyArray<HostEntry>) => {
       h.path.attrs({
         d: [...edges.map(reach), ...drops].join(""),
         fill: "none",
-        stroke: "#6F757A",
+        stroke: "var(--muted)",
         ...(k === 0 ? {} : { "stroke-dasharray": "3 3" })
       }),
       h.path.attrs({
         d: ends.map((e) => `M${e - 3} ${base - 10}L${e} ${base - 6.5}L${e + 3} ${base - 10}`).join(""),
         fill: "none",
-        stroke: "#6F757A"
+        stroke: "var(--muted)"
       }),
-      h.circle.attrs({ cx: `${start}`, cy: `${base - 8}`, r: "2.5", fill: "#1B1D1F" })
+      h.circle.attrs({ cx: `${start}`, cy: `${base - 8}`, r: "2.5", fill: "var(--ink)" })
     ]
   })
   return h.div.class("mesh").style({ height: `${base - 2}px` }).children(
@@ -624,11 +626,12 @@ export const Desktop = (
   group: string,
   freshness: Freshness,
   refreshing: boolean,
-  popover: ProjectPopoverState = null
+  popover: ProjectPopoverState = null,
+  theme: Theme = "light"
 ) => {
   const hosts = visibleHosts(s, group)
   return h.div.class("desktop").children(
-    TopBar(h, s, group, freshness, refreshing),
+    TopBar(h, s, group, freshness, refreshing, theme),
     h.div.class("body").children(
       h.main.class("board").children(
         Mesh(h, hosts),

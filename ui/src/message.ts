@@ -8,6 +8,9 @@ export type Tab = typeof Tab.Type
 export const Page = Schema.Literals(["fleet", "vaults"])
 export type Page = typeof Page.Type
 
+export const Theme = Schema.Literals(["light", "dark"])
+export type Theme = typeof Theme.Type
+
 export const ProjectPRSchema = Schema.Struct({
   number: Schema.Number,
   title: Schema.String,
@@ -23,6 +26,7 @@ export const Message = UiSchema.TaggedEnum({
   PickedGroup: { group: Schema.String },
   PickedPage: { page: Page },
   PickedTab: { tab: Tab },
+  ToggledTheme: {},
   ChangedCompact: { compact: Schema.Boolean },
   PickedProject: { id: Schema.String },
   ClosedProject: {},

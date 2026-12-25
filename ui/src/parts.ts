@@ -13,7 +13,7 @@ import {
 } from "./derive.ts"
 import type { FleetSnapshot } from "./domain.ts"
 import { type Glyph, type GlyphName, glyphs } from "./glyphs.ts"
-import { Message, type Page } from "./message.ts"
+import { Message, type Page, type Theme } from "./message.ts"
 
 export type H = Html.H<Message>
 
@@ -186,6 +186,15 @@ export const RefreshIcon = (h: H) =>
     h.path.attr("d", "M21 12a9 9 0 1 1-2.64-6.36L21 8"),
     h.path.attr("d", "M21 3v5h-5")
   )
+
+export const ThemeToggle = (h: H, theme: Theme) => {
+  const next = theme === "dark" ? "light" : "dark"
+  const label = `Switch to ${next} mode`
+  return h.button.class("theme-toggle")
+    .attrs({ type: "button", "aria-label": label, title: label, "aria-pressed": `${theme === "dark"}` })
+    .on("click", Message.ToggledTheme())
+    .children(GlyphIcon(h, theme === "dark" ? "sun" : "moon", 14))
+}
 
 export const alertCount = (n: number) => (n === 0 ? "no doctor alerts" : `${n} doctor alert${n === 1 ? "" : "s"}`)
 
