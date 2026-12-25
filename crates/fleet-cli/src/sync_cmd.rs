@@ -59,12 +59,13 @@ pub fn run_sync(
                 .with_context(|| format!("cleanup legacy git co-author artifacts for '{local_name}'"))?;
         }
         println!(
-            "Local sync [{local_name}]: instructions={} skills={} profiles={} mcp={} tools={}",
+            "Local sync [{local_name}]: instructions={} skills={} profiles={} mcp={} tools={} hooks={}",
             report.instructions_ok,
             report.skills_linked,
             report.profiles_synced,
             report.mcp_synced,
-            report.tools_synced
+            report.tools_synced,
+            report.hooks_synced
         );
         for w in &report.warnings {
             eprintln!("warning: {w}");
@@ -91,12 +92,13 @@ pub fn run_sync(
         let report = reconcile_local_config(agents_dir, &home, &fleet_json, name)
             .with_context(|| format!("reconcile local config for '{name}'"))?;
         println!(
-            "=== {name} [OK] ===\n  local: instructions={} skills={} profiles={} mcp={} tools={}",
+            "=== {name} [OK] ===\n  local: instructions={} skills={} profiles={} mcp={} tools={} hooks={}",
             report.instructions_ok,
             report.skills_linked,
             report.profiles_synced,
             report.mcp_synced,
-            report.tools_synced
+            report.tools_synced,
+            report.hooks_synced
         );
         for w in &report.warnings {
             eprintln!("  warning: {w}");

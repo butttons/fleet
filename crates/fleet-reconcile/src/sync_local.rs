@@ -18,6 +18,8 @@ pub struct LocalSyncReport {
     pub profiles_synced: usize,
     pub mcp_synced: usize,
     pub tools_synced: usize,
+    #[serde(default)]
+    pub hooks_synced: usize,
     pub warnings: Vec<String>,
 }
 
@@ -63,6 +65,7 @@ pub fn reconcile_local_config(
     report.instructions_ok = sync_instructions(agents_dir, home_dir, host_cfg, harness_cfg, &mut report.warnings);
     report.profiles_synced = sync_paseo_profiles(home_dir, host_cfg, harness_cfg, profiles_cfg, &mut report.warnings);
     report.tools_synced = sync_tools(agents_dir, home_dir, fleet_json, host_name, &mut report.warnings);
+    report.hooks_synced = sync_hooks(home_dir, host_cfg, harness_cfg, &mut report.warnings);
 
     Ok(report)
 }
@@ -1007,4 +1010,410 @@ pub fn sync_tools(
     }
 
     synced
+}
+
+fn expand_hook_commands(val: &Value, home_dir: &Path) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "command"
+                    && let Some(cmd) = v.as_str()
+                    && cmd.starts_with("~/")
+                {
+                    let expanded = format!(
+                        "{}{}",
+                        home_dir.to_string_lossy().trim_end_matches('/'),
+                        &cmd[1..]
+                    );
+                    out.insert(k.clone(), Value::String(expanded));
+                } else {
+                    out.insert(k.clone(), expand_hook_commands(v, home_dir));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|v| expand_hook_commands(v, home_dir)).collect())
+        }
+        _ => val.clone(),
+    }
+}
+
+fn merge_event_array(existing: &mut Vec<Value>, desired: &[Value]) {
+    for entry in desired {
+        if !existing.contains(entry) {
+            existing.push(entry.clone());
+        }
+    }
+}
+
+fn sync_hooks(
+    home_dir: &Path,
+    host_cfg: &Map<String, Value>,
+    harness_cfg: Option<&Map<String, Value>>,
+    warnings: &mut Vec<String>,
+) -> usize {
+    let Some(harnesses) = harness_cfg else {
+        return 0;
+    };
+
+    let mut keys: Vec<&String> = harnesses.keys().collect();
+    keys.sort();
+
+    let mut synced = 0;
+    for key in keys {
+        if !host_has_harness(host_cfg, key) {
+            continue;
+        }
+        let h_obj = harnesses.get(key).and_then(Value::as_object);
+        let Some(hooks_obj) = get_obj(h_obj, "hooks").filter(|m| !m.is_empty()) else {
+            continue;
+        };
+
+        if let Some(hooks_target) = get_str(h_obj, "hooksTarget").filter(|s| !s.is_empty()) {
+            let dest = expand_home(hooks_target, home_dir);
+            let existing_snapshot = read_json_object(&dest);
+            let mut data = existing_snapshot.clone().unwrap_or_default();
+
+            for (hk, hv) in hooks_obj {
+                let expanded = expand_hook_commands(hv, home_dir);
+                match expanded {
+                    Value::Array(desired_arr) => {
+                        if let Some(Value::Array(existing_arr)) = data.get_mut(hk) {
+                            merge_event_array(existing_arr, &desired_arr);
+                        } else {
+                            let mut fresh = Vec::with_capacity(desired_arr.len());
+                            merge_event_array(&mut fresh, &desired_arr);
+                            data.insert(hk.clone(), Value::Array(fresh));
+                        }
+                    }
+                    Value::Object(desired_map) if hk == "hooks" => {
+                        if let Some(Value::Object(existing_map)) = data.get_mut(hk) {
+                            for (ev, ev_val) in desired_map {
+                                if let Value::Array(desired_arr) = ev_val {
+                                    if let Some(Value::Array(existing_arr)) =
+                                        existing_map.get_mut(&ev)
+                                    {
+                                        merge_event_array(existing_arr, &desired_arr);
+                                    } else {
+                                        let mut fresh = Vec::with_capacity(desired_arr.len());
+                                        merge_event_array(&mut fresh, &desired_arr);
+                                        existing_map.insert(ev, Value::Array(fresh));
+                                    }
+                                } else {
+                                    existing_map.insert(ev, ev_val);
+                                }
+                            }
+                        } else {
+                            data.insert(hk.clone(), Value::Object(desired_map));
+                        }
+                    }
+                    other => {
+                        data.insert(hk.clone(), other);
+                    }
+                }
+            }
+
+            let changed = existing_snapshot.as_ref() != Some(&data);
+            if changed
+                && let Err(err) = write_json_atomic(&dest, &Value::Object(data))
+            {
+                warnings.push(format!("hooks ({key}): {err}"));
+                continue;
+            }
+            synced += 1;
+        } else if let Some(settings_target) =
+            get_str(h_obj, "settingsTarget").filter(|s| !s.is_empty())
+        {
+            let dest = expand_home(settings_target, home_dir);
+            let existing_snapshot = read_json_object(&dest);
+            let mut data = existing_snapshot.clone().unwrap_or_default();
+
+            let hooks_entry = data
+                .entry("hooks".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !hooks_entry.is_object() {
+                *hooks_entry = Value::Object(Map::new());
+            }
+            if let Some(hooks_map) = hooks_entry.as_object_mut() {
+                for (event_name, desired_entries) in hooks_obj {
+                    let expanded = expand_hook_commands(desired_entries, home_dir);
+                    if let Value::Array(desired_arr) = expanded {
+                        let ev_entry = hooks_map
+                            .entry(event_name.clone())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if !ev_entry.is_array() {
+                            *ev_entry = Value::Array(Vec::new());
+                        }
+                        if let Some(existing_arr) = ev_entry.as_array_mut() {
+                            merge_event_array(existing_arr, &desired_arr);
+                        }
+                    }
+                }
+            }
+
+            let changed = existing_snapshot.as_ref() != Some(&data);
+            if changed
+                && let Err(err) = write_json_atomic(&dest, &Value::Object(data))
+            {
+                warnings.push(format!("hooks ({key}): {err}"));
+                continue;
+            }
+            synced += 1;
+        }
+    }
+
+    synced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fleet-sync-hooks-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sync_hooks_agy_hooks_target_merges_expands_and_is_idempotent() {
+        let tmp = TempDir::new("agy");
+        let home = tmp.path();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+        let existing = json!({
+            "unmanaged-hook": {
+                "PostToolUse": [{"command": "/usr/bin/true"}]
+            },
+            "tape-sync": {
+                "SessionStart": [{"command": "/old/tape-sync"}]
+            }
+        });
+        fs::write(&hooks_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+        let host_cfg = json!({ "harnesses": ["agy"] }).as_object().unwrap().clone();
+        let harness_cfg = json!({
+            "agy": {
+                "hooksTarget": "~/.gemini/config/hooks.json",
+                "hooks": {
+                    "tape-sync": {
+                        "SessionStart": [{"command": "/bin/sh -c 'tape sync'"}]
+                    },
+                    "bgx-auto-detach": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [{"type": "command", "command": "~/.local/bin/bgx-pretool"}]
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut warnings = Vec::new();
+        let n1 = sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings);
+        assert_eq!(n1, 1);
+        assert!(warnings.is_empty());
+
+        let expected_cmd = format!("{}/.local/bin/bgx-pretool", home.display());
+        let after1: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(
+            after1["unmanaged-hook"],
+            json!({"PostToolUse": [{"command": "/usr/bin/true"}]})
+        );
+        assert_eq!(
+            after1["tape-sync"],
+            json!({"SessionStart": [{"command": "/bin/sh -c 'tape sync'"}]})
+        );
+        assert_eq!(
+            after1["bgx-auto-detach"]["PreToolUse"][0]["hooks"][0]["command"],
+            json!(expected_cmd)
+        );
+
+        let bytes1 = fs::read(&hooks_path).unwrap();
+        let n2 = sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings);
+        assert_eq!(n2, 1);
+        assert!(warnings.is_empty());
+        assert_eq!(fs::read(&hooks_path).unwrap(), bytes1);
+    }
+
+    #[test]
+    fn sync_hooks_claude_settings_target_preserves_settings_and_dedupes() {
+        let tmp = TempDir::new("claude");
+        let home = tmp.path();
+        let settings_path = home.join(".claude/settings.json");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+        let existing = json!({
+            "theme": "dark",
+            "permissions": {"allow": ["Read"]},
+            "hooks": {
+                "Notification": [{"hooks": [{"type": "command", "command": "/usr/bin/paseo-notify"}]}],
+                "PostToolUse": [{"hooks": [{"type": "command", "command": "/usr/bin/paseo-post"}]}]
+            }
+        });
+        fs::write(&settings_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+        let host_cfg = json!({ "harnesses": ["claude"] }).as_object().unwrap().clone();
+        let harness_cfg = json!({
+            "claude": {
+                "settingsTarget": "~/.claude/settings.json",
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": "~/.local/bin/bgx-pretool"}]
+                        }
+                    ],
+                    "SessionStart": [
+                        {
+                            "hooks": [{"type": "command", "command": "/bin/sh -c 'echo hi'"}]
+                        }
+                    ]
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut warnings = Vec::new();
+        assert_eq!(sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings), 1);
+        assert!(warnings.is_empty());
+
+        let expected_cmd = format!("{}/.local/bin/bgx-pretool", home.display());
+        let after1: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(after1["theme"], json!("dark"));
+        assert_eq!(after1["permissions"], json!({"allow": ["Read"]}));
+        assert_eq!(after1["hooks"]["Notification"].as_array().unwrap().len(), 1);
+        assert_eq!(after1["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(after1["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after1["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            json!(expected_cmd)
+        );
+        assert_eq!(after1["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+
+        // Second run must not duplicate entries
+        assert_eq!(sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings), 1);
+        let after2: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(after2, after1);
+    }
+
+    #[test]
+    fn sync_hooks_codex_hooks_target_merges_nested_event_arrays_without_dupes() {
+        let tmp = TempDir::new("codex");
+        let home = tmp.path();
+        let hooks_path = home.join(".codex/hooks.json");
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+        let existing = json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "shell",
+                        "hooks": [{"type": "command", "command": "/usr/bin/paseo-pre"}]
+                    }
+                ],
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "/usr/bin/paseo-stop"}]}
+                ]
+            }
+        });
+        fs::write(&hooks_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+        let host_cfg = json!({ "harnesses": ["codex"] }).as_object().unwrap().clone();
+        let harness_cfg = json!({
+            "codex": {
+                "hooksTarget": "~/.codex/hooks.json",
+                "hooks": {
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "shell",
+                                "hooks": [{"type": "command", "command": "~/.local/bin/bgx-pretool"}]
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut warnings = Vec::new();
+        assert_eq!(sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings), 1);
+        assert!(warnings.is_empty());
+
+        let expected_cmd = format!("{}/.local/bin/bgx-pretool", home.display());
+        let after1: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+        let pre = after1["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], json!("/usr/bin/paseo-pre"));
+        assert_eq!(pre[1]["hooks"][0]["command"], json!(expected_cmd));
+        assert_eq!(after1["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+        // Idempotent second run
+        assert_eq!(sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings), 1);
+        let after2: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+        assert_eq!(after2, after1);
+    }
+
+    #[test]
+    fn sync_hooks_skips_unassigned_harness() {
+        let tmp = TempDir::new("skip");
+        let home = tmp.path();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+
+        let host_cfg = json!({ "harnesses": ["claude"] }).as_object().unwrap().clone();
+        let harness_cfg = json!({
+            "agy": {
+                "hooksTarget": "~/.gemini/config/hooks.json",
+                "hooks": {
+                    "tape-sync": {
+                        "SessionStart": [{"command": "~/.local/bin/tape"}]
+                    }
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut warnings = Vec::new();
+        assert_eq!(sync_hooks(home, &host_cfg, Some(&harness_cfg), &mut warnings), 0);
+        assert!(warnings.is_empty());
+        assert!(!hooks_path.exists());
+    }
 }

@@ -545,6 +545,7 @@ pub async fn handle_mesh_event(
                         skills_linked = report.skills_linked,
                         profiles_synced = report.profiles_synced,
                         mcp_synced = report.mcp_synced,
+                        hooks_synced = report.hooks_synced,
                         "reconciled local config after desired update"
                     );
                 }
