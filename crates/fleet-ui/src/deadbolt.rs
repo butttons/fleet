@@ -291,6 +291,23 @@ impl DeadboltState {
         String::new()
     }
 
+    async fn resolve_item_target(&self, vault: &str, name: &str) -> Result<String, Response> {
+        let (code, out, stderr) = self
+            .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", vault, "ls"])
+            .await
+            .map_err(|e| json_response(StatusCode::BAD_GATEWAY, json!({"error": e})))?;
+        if code != 0 {
+            return Err(deadbolt_cmd_error(code, &stderr, "failed to list items"));
+        }
+        let rows = parse_item_ls(&out);
+        resolve_exact_item_id(&rows, name).ok_or_else(|| {
+            json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": format!("item {name:?} not found in vault {vault:?}")}),
+            )
+        })
+    }
+
     async fn set_field_stdin(
         &self,
         vault: &str,
@@ -441,6 +458,18 @@ pub fn parse_item_ls(output: &str) -> Vec<DeadboltLsRow> {
         }
     }
     rows
+}
+
+pub fn resolve_exact_item_id(rows: &[DeadboltLsRow], name: &str) -> Option<String> {
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.name == name && !row.id.is_empty())
+    {
+        return Some(row.id.clone());
+    }
+    rows.iter()
+        .find(|row| row.id == name && !row.id.is_empty())
+        .map(|row| row.id.clone())
 }
 
 fn parse_split_csv(s: &str) -> Vec<String> {
@@ -676,9 +705,14 @@ async fn handle_items(
                 used_in: Vec::new(),
                 how_to_obtain: String::new(),
             };
-            // Always call show WITHOUT --reveal.
+            // Always call show WITHOUT --reveal. Use the exact item ID to avoid substring ambiguity.
+            let target = if !it.id.is_empty() {
+                &it.id
+            } else {
+                &it.name
+            };
             if let Ok((0, s_out, _)) = st
-                .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault_c, "show", &row.name])
+                .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault_c, "show", target])
                 .await
             {
                 let parsed = parse_deadbolt_show(&s_out);
@@ -754,9 +788,14 @@ async fn handle_item_get(
         );
     }
 
+    let target = match h.resolve_item_target(&vault, name).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
     // Strictly WITHOUT --reveal.
     let (code, out, stderr) = match h
-        .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "show", name])
+        .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "show", &target])
         .await
     {
         Ok(r) => r,
@@ -894,12 +933,18 @@ async fn handle_item_create(State(h): State<Arc<DeadboltState>>, body: Bytes) ->
         return deadbolt_cmd_error(code, &stderr, "failed to create item");
     }
 
-    for f in &req.fields {
-        if let Err(resp) = h
-            .set_field_stdin(&vault, name, &f.name, &f.value, f.is_secret)
-            .await
-        {
-            return resp;
+    if !req.fields.is_empty() {
+        let target = match h.resolve_item_target(&vault, name).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        for f in &req.fields {
+            if let Err(resp) = h
+                .set_field_stdin(&vault, &target, &f.name, &f.value, f.is_secret)
+                .await
+            {
+                return resp;
+            }
         }
     }
     json_response(StatusCode::OK, json!({"ok": true, "name": name}))
@@ -929,8 +974,12 @@ async fn handle_item_delete(State(h): State<Arc<DeadboltState>>, body: Bytes) ->
             json!({"error": "invalid or missing item name"}),
         );
     }
+    let target = match h.resolve_item_target(&vault, name).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let (code, _, stderr) = match h
-        .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "rm", name])
+        .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "rm", &target])
         .await
     {
         Ok(r) => r,
@@ -975,7 +1024,11 @@ async fn handle_reveal(State(h): State<Arc<DeadboltState>>, body: Bytes) -> Resp
         );
     }
 
-    let ref_uri = format!("deadbolt://{vault}/{item}/{}", req.field);
+    let target = match h.resolve_item_target(&vault, item).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let ref_uri = format!("deadbolt://{vault}/{target}/{}", req.field);
     let (code, out, stderr) = match h
         .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "read", &ref_uri])
         .await
@@ -1031,8 +1084,12 @@ async fn handle_field_set(State(h): State<Arc<DeadboltState>>, body: Bytes) -> R
             json!({"error": "invalid field name (must match [a-z][a-z0-9_-]{0,63})"}),
         );
     }
+    let target = match h.resolve_item_target(&vault, item).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = h
-        .set_field_stdin(&vault, item, &req.field, &req.value, req.is_secret)
+        .set_field_stdin(&vault, &target, &req.field, &req.value, req.is_secret)
         .await
     {
         return resp;
@@ -1072,11 +1129,15 @@ async fn handle_field_delete(State(h): State<Arc<DeadboltState>>, body: Bytes) -
             json!({"error": "invalid field name"}),
         );
     }
+    let target = match h.resolve_item_target(&vault, item).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let (code, _, stderr) = match h
         .run(
             DEADBOLT_CMD_TIMEOUT,
             None,
-            &["-v", &vault, "unset", "--field", &req.field, item],
+            &["-v", &vault, "unset", "--field", &req.field, &target],
         )
         .await
     {
@@ -1163,12 +1224,18 @@ async fn handle_import_env(State(h): State<Arc<DeadboltState>>, body: Bytes) -> 
             );
         }
     }
-    for e in &req.entries {
-        if let Err(resp) = h
-            .set_field_stdin(&vault, item, &e.field, &e.value, e.is_secret)
-            .await
-        {
-            return resp;
+    if !req.entries.is_empty() {
+        let target = match h.resolve_item_target(&vault, item).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        for e in &req.entries {
+            if let Err(resp) = h
+                .set_field_stdin(&vault, &target, &e.field, &e.value, e.is_secret)
+                .await
+            {
+                return resp;
+            }
         }
     }
     json_response(
@@ -1281,12 +1348,19 @@ async fn handle_provenance(State(h): State<Arc<DeadboltState>>, body: Bytes) -> 
         ("meta_used_in", used_in.join(", ")),
         ("meta_how_to_obtain", req.how_to_obtain.trim().to_string()),
     ];
-    for (key, val) in fields {
-        if val.is_empty() {
-            continue;
-        }
-        if let Err(resp) = h.set_field_stdin(&vault, item, key, &val, false).await {
-            return resp;
+    let non_empty: Vec<(&str, String)> = fields
+        .into_iter()
+        .filter(|(_, val)| !val.is_empty())
+        .collect();
+    if !non_empty.is_empty() {
+        let target = match h.resolve_item_target(&vault, item).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        for (key, val) in non_empty {
+            if let Err(resp) = h.set_field_stdin(&vault, &target, key, &val, false).await {
+                return resp;
+            }
         }
     }
     json_response(StatusCode::OK, json!({"ok": true}))
@@ -1361,5 +1435,45 @@ meta_used_in            cf-mono, api-worker
         assert!(!TYPE_RE.is_match("Note"));
         assert!(TAG_RE.is_match("managed/fleet"));
         assert!(!TAG_RE.is_match("bad tag"));
+    }
+
+    #[test]
+    fn test_resolve_exact_item_id_disambiguates_substrings() {
+        let rows = parse_item_ls(
+            "ace3\thodor-app\n\
+             38b4\tapp\n\
+             9e1b\tapp-infra\n\
+             72f8\tacme-canvas\n",
+        );
+        assert_eq!(resolve_exact_item_id(&rows, "app").as_deref(), Some("38b4"));
+        assert_eq!(
+            resolve_exact_item_id(&rows, "hodor-app").as_deref(),
+            Some("ace3")
+        );
+        assert_eq!(
+            resolve_exact_item_id(&rows, "app-infra").as_deref(),
+            Some("9e1b")
+        );
+        assert_eq!(
+            resolve_exact_item_id(&rows, "acme-canvas").as_deref(),
+            Some("72f8")
+        );
+        // Lookup by exact ID also resolves cleanly.
+        assert_eq!(
+            resolve_exact_item_id(&rows, "38b4").as_deref(),
+            Some("38b4")
+        );
+        // Substring-only queries must NOT match another item.
+        assert_eq!(resolve_exact_item_id(&rows, "hodor"), None);
+        assert_eq!(resolve_exact_item_id(&rows, "missing"), None);
+    }
+
+    #[test]
+    fn test_resolve_exact_item_id_skips_empty_ids() {
+        let rows = vec![DeadboltLsRow {
+            id: String::new(),
+            name: "app".to_string(),
+        }];
+        assert_eq!(resolve_exact_item_id(&rows, "app"), None);
     }
 }
