@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
-use fleet_core::{FleetConfig, SecretItem, SecretsConfig};
+use chrono::Utc;
+use fleet_core::{
+    FleetConfig, SecretItem, SecretsConfig, VaultBackupState,
+    default_backup_state_path, load_backup_state, parse_deadbolt_ref, save_backup_state,
+};
 use fleet_reconcile::{SSH_DEFAULT_OPTS, shell_quote};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySource {
@@ -311,6 +316,45 @@ pub fn validate_secrets(scfg: &SecretsConfig, cfg: &FleetConfig) -> Vec<String> 
         for h in &vault.hosts {
             if !cfg.hosts.contains_key(h) {
                 errs.push(format!("vaults.{vname}.hosts: unknown host '{h}'"));
+            }
+        }
+        if let Some(backup) = &vault.backup {
+            if backup.op_vault.trim().is_empty() {
+                errs.push(format!("vaults.{vname}.backup.opVault: must be non-empty"));
+            }
+            if !backup.token_ref.starts_with("deadbolt://") {
+                errs.push(format!(
+                    "vaults.{vname}.backup.tokenRef: must start with 'deadbolt://'"
+                ));
+            } else if let Some((rv, ri, rf)) = parse_deadbolt_ref(&backup.token_ref) {
+                if !scfg.vaults.contains_key(rv) {
+                    errs.push(format!(
+                        "vaults.{vname}.backup.tokenRef: unknown vault '{rv}'"
+                    ));
+                } else if let Some(ref_item) = scfg.items.get(ri) {
+                    if ref_item.vault != rv {
+                        errs.push(format!(
+                            "vaults.{vname}.backup.tokenRef: item '{ri}' belongs to vault '{}', not '{rv}'",
+                            ref_item.vault
+                        ));
+                    } else if !ref_item
+                        .keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(rf))
+                    {
+                        errs.push(format!(
+                            "vaults.{vname}.backup.tokenRef: unknown field '{rf}' in item '{ri}'"
+                        ));
+                    }
+                } else {
+                    errs.push(format!(
+                        "vaults.{vname}.backup.tokenRef: unknown item '{ri}'"
+                    ));
+                }
+            } else {
+                errs.push(format!(
+                    "vaults.{vname}.backup.tokenRef: expected deadbolt://<vault>/<item>/<field>"
+                ));
             }
         }
     }
@@ -1504,19 +1548,623 @@ pub fn parse_kv_text(text: &str) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// Execute `fleet secrets push <vault> <item> [--file <path>]`.
+/// Summary record for a single item processed by `fleet secrets backup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupItemResult {
+    pub vault: String,
+    #[serde(rename = "opVault")]
+    pub op_vault: String,
+    pub item: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Overall report returned by `fleet secrets backup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupReport {
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub ok: bool,
+    #[serde(rename = "backedUp")]
+    pub backed_up: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub errors: usize,
+    pub items: Vec<BackupItemResult>,
+}
+
+/// Compute a deterministic SHA-256 hex digest over sorted `(field_name, value)` pairs
+/// and item provenance (`description`, `usedIn`, `howToObtain`).
+pub fn compute_backup_digest(
+    secret_fields: &BTreeMap<String, String>,
+    plain_fields: &BTreeMap<String, String>,
+    description: &str,
+    used_in: &[String],
+    how_to_obtain: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    let feed_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    hasher.update(b"secret\0");
+    hasher.update((secret_fields.len() as u64).to_le_bytes());
+    for (k, v) in secret_fields {
+        feed_str(&mut hasher, k);
+        feed_str(&mut hasher, v);
+    }
+    hasher.update(b"plain\0");
+    hasher.update((plain_fields.len() as u64).to_le_bytes());
+    for (k, v) in plain_fields {
+        feed_str(&mut hasher, k);
+        feed_str(&mut hasher, v);
+    }
+    hasher.update(b"desc\0");
+    feed_str(&mut hasher, description);
+    hasher.update(b"used_in\0");
+    hasher.update((used_in.len() as u64).to_le_bytes());
+    for u in used_in {
+        feed_str(&mut hasher, u);
+    }
+    hasher.update(b"how_to_obtain\0");
+    feed_str(&mut hasher, how_to_obtain);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Format provenance notes for a 1Password Secure Note `notesPlain` field.
+fn format_provenance_notes(description: &str, used_in: &[String], how_to_obtain: &str) -> String {
+    let mut parts = Vec::new();
+    if !description.trim().is_empty() {
+        parts.push(format!("Description: {}", description.trim()));
+    }
+    if !used_in.is_empty() {
+        parts.push(format!("Used in: {}", used_in.join(", ")));
+    }
+    if !how_to_obtain.trim().is_empty() {
+        parts.push(format!("How to obtain: {}", how_to_obtain.trim()));
+    }
+    parts.join("\n")
+}
+
+/// Build a 1Password Secure Note JSON payload suitable for stdin templates.
+#[allow(clippy::too_many_arguments)]
+pub fn build_op_secure_note_payload(
+    title: &str,
+    vault_name: &str,
+    secret_fields: &BTreeMap<String, String>,
+    plain_fields: &BTreeMap<String, String>,
+    description: &str,
+    used_in: &[String],
+    how_to_obtain: &str,
+    meta_sha256: &str,
+) -> Value {
+    let notes = format_provenance_notes(description, used_in, how_to_obtain);
+    let mut fields = vec![
+        json!({
+            "id": "notesPlain",
+            "type": "STRING",
+            "purpose": "NOTES",
+            "label": "notesPlain",
+            "value": notes
+        }),
+        json!({
+            "id": "meta_sha256",
+            "label": "meta_sha256",
+            "type": "STRING",
+            "value": meta_sha256
+        }),
+    ];
+    for (k, v) in secret_fields {
+        fields.push(json!({
+            "id": k,
+            "label": k,
+            "type": "CONCEALED",
+            "value": v
+        }));
+    }
+    for (k, v) in plain_fields {
+        fields.push(json!({
+            "id": k,
+            "label": k,
+            "type": "STRING",
+            "value": v
+        }));
+    }
+    json!({
+        "title": title,
+        "category": "SECURE_NOTE",
+        "tags": ["managed/fleet", format!("deadbolt/{vault_name}")],
+        "fields": fields
+    })
+}
+
+fn deadbolt_get_field(db: &Path, vault: &str, item_id: &str, field: &str) -> Result<String> {
+    let (rc, out, _) = run_cmd(
+        db,
+        &[
+            "-v".to_string(),
+            vault.to_string(),
+            "get".to_string(),
+            item_id.to_string(),
+            "-f".to_string(),
+            field.to_string(),
+        ],
+        None,
+        &[],
+        None,
+    );
+    if rc != 0 {
+        bail!("deadbolt get failed for {vault}/{item_id}/{field} (rc={rc})");
+    }
+    Ok(out.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_deadbolt_token_ref(db: &Path, token_ref: &str) -> Result<String> {
+    let (rv, ri, rf) = parse_deadbolt_ref(token_ref)
+        .ok_or_else(|| anyhow!("Invalid tokenRef '{token_ref}' (expected deadbolt://<vault>/<item>/<field>)"))?;
+    let (ls_rc, ls_out, _) = run_cmd(
+        db,
+        &["-v".to_string(), rv.to_string(), "ls".to_string()],
+        None,
+        &[],
+        None,
+    );
+    if ls_rc != 0 {
+        bail!(
+            "Failed to list Deadbolt vault '{rv}' for backup token (rc={ls_rc}).\nNext: fleet secrets push {rv} {ri}"
+        );
+    }
+    let label_to_id = parse_deadbolt_ls(&ls_out);
+    let Some(item_id) = label_to_id.get(ri) else {
+        bail!(
+            "Backup token item '{rv}/{ri}' not found in Deadbolt.\nNext: fleet secrets push {rv} {ri}"
+        );
+    };
+    let val = deadbolt_get_field(db, rv, item_id, rf).map_err(|_| {
+        anyhow!(
+            "Backup token field '{rv}/{ri}/{rf}' missing in Deadbolt.\nNext: fleet secrets push {rv} {ri}"
+        )
+    })?;
+    if val.is_empty() {
+        bail!(
+            "Backup token field '{rv}/{ri}/{rf}' is empty in Deadbolt.\nNext: fleet secrets push {rv} {ri}"
+        );
+    }
+    Ok(val)
+}
+
+fn extract_op_field_value(item_obj: &Value, field_name: &str) -> Option<String> {
+    let fields = item_obj.get("fields")?.as_array()?;
+    for f in fields {
+        let id = f.get("id").and_then(Value::as_str).unwrap_or("");
+        let label = f.get("label").and_then(Value::as_str).unwrap_or("");
+        if id == field_name || label == field_name {
+            return f.get("value").and_then(Value::as_str).map(ToString::to_string);
+        }
+    }
+    None
+}
+
+fn op_list_titles_to_ids(op_exe: &Path, op_vault: &str, token: &str) -> Result<BTreeMap<String, String>> {
+    let env = [("OP_SERVICE_ACCOUNT_TOKEN", token)];
+    let (rc, out, _) = run_cmd(
+        op_exe,
+        &[
+            "item".to_string(),
+            "list".to_string(),
+            "--vault".to_string(),
+            op_vault.to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ],
+        None,
+        &env,
+        None,
+    );
+    if rc != 0 {
+        bail!("op item list failed for vault '{op_vault}' (rc={rc})");
+    }
+    let listed: Value = serde_json::from_str(&out)
+        .with_context(|| format!("parse op item list JSON for vault '{op_vault}'"))?;
+    let mut map = BTreeMap::new();
+    if let Some(arr) = listed.as_array() {
+        for it in arr {
+            if let (Some(id), Some(title)) = (
+                it.get("id").and_then(Value::as_str),
+                it.get("title").and_then(Value::as_str),
+            ) {
+                map.insert(title.to_string(), id.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn op_get_meta_sha256(op_exe: &Path, op_vault: &str, item_id: &str, token: &str) -> Result<Option<String>> {
+    let env = [("OP_SERVICE_ACCOUNT_TOKEN", token)];
+    let (rc, out, _) = run_cmd(
+        op_exe,
+        &[
+            "item".to_string(),
+            "get".to_string(),
+            item_id.to_string(),
+            "--vault".to_string(),
+            op_vault.to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ],
+        None,
+        &env,
+        None,
+    );
+    if rc != 0 {
+        bail!("op item get failed for item '{item_id}' in vault '{op_vault}' (rc={rc})");
+    }
+    let obj: Value = serde_json::from_str(&out)
+        .with_context(|| format!("parse op item get JSON for '{item_id}'"))?;
+    Ok(extract_op_field_value(&obj, "meta_sha256"))
+}
+
+fn op_upsert_secure_note(
+    op_exe: &Path,
+    op_vault: &str,
+    existing_id: Option<&str>,
+    payload: &Value,
+    token: &str,
+) -> Result<()> {
+    let payload_json = serde_json::to_string(payload)?;
+    let env = [("OP_SERVICE_ACCOUNT_TOKEN", token)];
+    let args = match existing_id {
+        Some(id) => vec![
+            "item".to_string(),
+            "edit".to_string(),
+            id.to_string(),
+            "--vault".to_string(),
+            op_vault.to_string(),
+        ],
+        None => vec![
+            "item".to_string(),
+            "create".to_string(),
+            "--vault".to_string(),
+            op_vault.to_string(),
+            "-".to_string(),
+        ],
+    };
+    let (rc, _, _) = run_cmd(op_exe, &args, None, &env, Some(&payload_json));
+    if rc != 0 {
+        let verb = if existing_id.is_some() { "edit" } else { "create" };
+        bail!("op item {verb} failed in vault '{op_vault}' (rc={rc})");
+    }
+    Ok(())
+}
+
+/// Execute `fleet secrets backup [--dry-run] [--vault <v>] [--item <i>] [--force]`.
+pub fn run_backup(
+    agents_dir: &Path,
+    dry_run: bool,
+    vault_filter: Option<&str>,
+    item_filter: Option<&str>,
+    force: bool,
+    state_path: Option<&Path>,
+) -> Result<BackupReport> {
+    let scfg = SecretsConfig::load(agents_dir.join("secrets.json"))
+        .with_context(|| format!("load {}/secrets.json", agents_dir.display()))?;
+    let db = deadbolt_exe()?;
+    let op_exe = find_in_path("op").ok_or_else(|| anyhow!("op CLI not found in PATH"))?;
+
+    let backup_vaults: Vec<(&String, &fleet_core::VaultBackupConfig)> = scfg
+        .vaults
+        .iter()
+        .filter_map(|(name, v)| {
+            if let Some(vf) = vault_filter.filter(|s| !s.is_empty())
+                && name != vf
+            {
+                return None;
+            }
+            v.backup.as_ref().map(|b| (name, b))
+        })
+        .collect();
+
+    if backup_vaults.is_empty() {
+        if let Some(vf) = vault_filter.filter(|s| !s.is_empty()) {
+            bail!("Vault '{vf}' has no backup config in secrets.json");
+        }
+        bail!("No vaults in secrets.json have a 'backup' section configured");
+    }
+
+    let state_file = state_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_backup_state_path);
+    let mut persisted = load_backup_state(&state_file)?.unwrap_or_default();
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    let mut report = BackupReport {
+        dry_run,
+        ok: true,
+        backed_up: 0,
+        unchanged: 0,
+        skipped: 0,
+        errors: 0,
+        items: Vec::new(),
+    };
+    let mut vaults_checked = 0usize;
+
+    for (vname, backup_cfg) in backup_vaults {
+        let token = resolve_deadbolt_token_ref(&db, &backup_cfg.token_ref)?;
+        let title_to_id = op_list_titles_to_ids(&op_exe, &backup_cfg.op_vault, &token)?;
+        vaults_checked += 1;
+
+        let (ls_rc, ls_out, _) = run_cmd(
+            &db,
+            &["-v".to_string(), vname.clone(), "ls".to_string()],
+            None,
+            &[],
+            None,
+        );
+        if ls_rc != 0 {
+            bail!("deadbolt ls failed for vault '{vname}' (rc={ls_rc})");
+        }
+        let db_label_to_id = parse_deadbolt_ls(&ls_out);
+
+        let mut vault_backed_up = 0usize;
+        let mut vault_unchanged = 0usize;
+
+        let target_items: Vec<&String> = scfg
+            .item_order
+            .iter()
+            .filter(|iname| {
+                let Some(imeta) = scfg.items.get(*iname) else {
+                    return false;
+                };
+                if &imeta.vault != vname {
+                    return false;
+                }
+                if let Some(itf) = item_filter.filter(|s| !s.is_empty())
+                    && iname.as_str() != itf
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        for iname in target_items {
+            let Some(imeta) = scfg.items.get(iname) else {
+                continue;
+            };
+            let Some(db_item_id) = db_label_to_id.get(iname) else {
+                report.skipped += 1;
+                report.items.push(BackupItemResult {
+                    vault: vname.clone(),
+                    op_vault: backup_cfg.op_vault.clone(),
+                    item: iname.clone(),
+                    action: "skipped".to_string(),
+                    reason: Some("missing in deadbolt".to_string()),
+                });
+                continue;
+            };
+
+            let (sh_rc, sh_out, _) = run_cmd(
+                &db,
+                &[
+                    "-v".to_string(),
+                    vname.clone(),
+                    "show".to_string(),
+                    db_item_id.clone(),
+                ],
+                None,
+                &[],
+                None,
+            );
+            if sh_rc != 0 {
+                report.errors += 1;
+                report.ok = false;
+                report.items.push(BackupItemResult {
+                    vault: vname.clone(),
+                    op_vault: backup_cfg.op_vault.clone(),
+                    item: iname.clone(),
+                    action: "error".to_string(),
+                    reason: Some(format!("deadbolt show failed (rc={sh_rc})")),
+                });
+                continue;
+            }
+
+            let raw_fields: Vec<String> = parse_deadbolt_show_fields(&sh_out)
+                .into_iter()
+                .filter(|f| {
+                    !matches!(
+                        f.as_str(),
+                        "meta_description" | "meta_used_in" | "meta_how_to_obtain" | "meta_sha256"
+                    )
+                })
+                .collect();
+
+            if raw_fields.is_empty() && imeta.plain.is_empty() {
+                report.skipped += 1;
+                report.items.push(BackupItemResult {
+                    vault: vname.clone(),
+                    op_vault: backup_cfg.op_vault.clone(),
+                    item: iname.clone(),
+                    action: "skipped".to_string(),
+                    reason: Some("empty".to_string()),
+                });
+                continue;
+            }
+
+            let mut secret_fields = BTreeMap::new();
+            let mut plain_fields: BTreeMap<String, String> = imeta
+                .plain
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut read_err = None;
+            for f in &raw_fields {
+                match deadbolt_get_field(&db, vname, db_item_id, f) {
+                    Ok(val) => {
+                        if let Some((pk, _)) =
+                            imeta.plain.iter().find(|(pk, _)| pk.eq_ignore_ascii_case(f))
+                        {
+                            plain_fields.insert(pk.clone(), val);
+                        } else {
+                            secret_fields.insert(f.clone(), val);
+                        }
+                    }
+                    Err(e) => {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = read_err {
+                report.errors += 1;
+                report.ok = false;
+                report.items.push(BackupItemResult {
+                    vault: vname.clone(),
+                    op_vault: backup_cfg.op_vault.clone(),
+                    item: iname.clone(),
+                    action: "error".to_string(),
+                    reason: Some(reason),
+                });
+                continue;
+            }
+
+            let digest = compute_backup_digest(
+                &secret_fields,
+                &plain_fields,
+                &imeta.description,
+                &imeta.used_in,
+                &imeta.how_to_obtain,
+            );
+
+            let existing_id = title_to_id.get(iname).map(String::as_str);
+            if let Some(eid) = existing_id
+                && !force
+            {
+                match op_get_meta_sha256(&op_exe, &backup_cfg.op_vault, eid, &token) {
+                    Ok(Some(remote_digest)) if remote_digest == digest => {
+                        report.unchanged += 1;
+                        vault_unchanged += 1;
+                        report.items.push(BackupItemResult {
+                            vault: vname.clone(),
+                            op_vault: backup_cfg.op_vault.clone(),
+                            item: iname.clone(),
+                            action: "unchanged".to_string(),
+                            reason: None,
+                        });
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report.errors += 1;
+                        report.ok = false;
+                        report.items.push(BackupItemResult {
+                            vault: vname.clone(),
+                            op_vault: backup_cfg.op_vault.clone(),
+                            item: iname.clone(),
+                            action: "error".to_string(),
+                            reason: Some(err.to_string()),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            if dry_run {
+                let action = if existing_id.is_some() {
+                    "would-update"
+                } else {
+                    "would-create"
+                };
+                report.backed_up += 1;
+                vault_backed_up += 1;
+                report.items.push(BackupItemResult {
+                    vault: vname.clone(),
+                    op_vault: backup_cfg.op_vault.clone(),
+                    item: iname.clone(),
+                    action: action.to_string(),
+                    reason: None,
+                });
+                continue;
+            }
+
+            let payload = build_op_secure_note_payload(
+                iname,
+                vname,
+                &secret_fields,
+                &plain_fields,
+                &imeta.description,
+                &imeta.used_in,
+                &imeta.how_to_obtain,
+                &digest,
+            );
+            match op_upsert_secure_note(&op_exe, &backup_cfg.op_vault, existing_id, &payload, &token) {
+                Ok(()) => {
+                    let action = if existing_id.is_some() {
+                        "updated"
+                    } else {
+                        "created"
+                    };
+                    report.backed_up += 1;
+                    vault_backed_up += 1;
+                    report.items.push(BackupItemResult {
+                        vault: vname.clone(),
+                        op_vault: backup_cfg.op_vault.clone(),
+                        item: iname.clone(),
+                        action: action.to_string(),
+                        reason: None,
+                    });
+                }
+                Err(err) => {
+                    report.errors += 1;
+                    report.ok = false;
+                    report.items.push(BackupItemResult {
+                        vault: vname.clone(),
+                        op_vault: backup_cfg.op_vault.clone(),
+                        item: iname.clone(),
+                        action: "error".to_string(),
+                        reason: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        if !dry_run {
+            persisted.vaults.insert(
+                vname.clone(),
+                VaultBackupState {
+                    last_backup_at: now_rfc3339.clone(),
+                    backed_up: vault_backed_up,
+                    unchanged: vault_unchanged,
+                },
+            );
+        }
+    }
+
+    if !dry_run && vaults_checked > 0 {
+        if item_filter.is_none_or(|s| s.is_empty()) {
+            persisted.last_backup_at = now_rfc3339;
+        }
+        let _ = save_backup_state(&state_file, &persisted);
+    }
+
+    Ok(report)
+}
+
+/// Execute `fleet secrets push <vault> <item> [--file <path>] [--no-backup]`.
 pub fn run_push(
     agents_dir: &Path,
     vault: &str,
     item: &str,
     file_path: Option<&str>,
+    no_backup: bool,
 ) -> Result<bool> {
     let scfg = SecretsConfig::load(agents_dir.join("secrets.json"))
         .with_context(|| format!("load {}/secrets.json", agents_dir.display()))?;
-    if !scfg.vaults.contains_key(vault) {
+    let Some(vault_cfg) = scfg.vaults.get(vault) else {
         let names: Vec<&str> = scfg.vaults.keys().map(String::as_str).collect();
         bail!("Unknown vault '{vault}'. Valid: {}", names.join(", "));
-    }
+    };
     if !is_valid_secret_item(item) {
         bail!("Invalid item name '{item}' (expected [project]__[sub] or [project])");
     }
@@ -1536,6 +2184,42 @@ pub fn run_push(
     }
     let count = upsert_deadbolt_note(vault, item, &kv, &BTreeMap::new(), &[])?;
     println!("[ok]   pushed {count} field(s) to {vault}/{item}");
+
+    if !no_backup && vault_cfg.backup.is_some() {
+        if find_in_path("op").is_none() {
+            println!("backup: skipped (op not installed)");
+        } else {
+            match run_backup(agents_dir, false, Some(vault), Some(item), false, None) {
+                Ok(rep) if rep.ok && rep.backed_up > 0 => {
+                    println!("backup: synced {vault}/{item}");
+                }
+                Ok(rep) if rep.ok && rep.unchanged > 0 => {
+                    println!("backup: unchanged {vault}/{item}");
+                }
+                Ok(rep) if rep.skipped > 0 => {
+                    let reason = rep
+                        .items
+                        .first()
+                        .and_then(|it| it.reason.as_deref())
+                        .unwrap_or("skipped");
+                    println!("backup: skipped ({reason})");
+                }
+                Ok(rep) => {
+                    let reason = rep
+                        .items
+                        .first()
+                        .and_then(|it| it.reason.as_deref())
+                        .unwrap_or("backup error");
+                    println!("backup: skipped ({reason})");
+                }
+                Err(err) => {
+                    let first_line = err.to_string().lines().next().unwrap_or("unavailable").to_string();
+                    println!("backup: skipped ({first_line})");
+                }
+            }
+        }
+    }
+
     Ok(true)
 }
 
@@ -1572,5 +2256,195 @@ PLAIN=hello
         let show = "id: abcd1234\ntitle: my-app\napi_key: ••••••••\ndb_url  ••••••••\n";
         let f = parse_deadbolt_show_fields(show);
         assert_eq!(f, vec!["api_key", "db_url"]);
+    }
+
+    #[test]
+    fn validate_secrets_checks_backup_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-cli-backup-val-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fleet_path = dir.join("fleet.json");
+        fs::write(
+            &fleet_path,
+            serde_json::to_string(&json!({
+                "hosts": {
+                    "host-a": { "role": "cockpit", "workDir": "/tmp/work" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg = FleetConfig::load(&fleet_path).unwrap();
+
+        let valid_path = dir.join("valid.json");
+        fs::write(
+            &valid_path,
+            serde_json::to_string(&json!({
+                "vaults": {
+                    "control": {
+                        "vaultId": "a".repeat(64),
+                        "hosts": ["host-a"],
+                        "description": "Control"
+                    },
+                    "org-a": {
+                        "vaultId": "b".repeat(64),
+                        "hosts": ["host-a"],
+                        "description": "Org A",
+                        "backup": {
+                            "opVault": "backup-org-a",
+                            "tokenRef": "deadbolt://control/op-backup/org_a_token"
+                        }
+                    }
+                },
+                "items": {
+                    "op-backup": {
+                        "vault": "control",
+                        "mode": "deadbolt",
+                        "description": "Backup tokens",
+                        "usedIn": ["fleet"],
+                        "howToObtain": "1Password service account",
+                        "opSource": { "type": "manual" },
+                        "keys": ["ORG_A_TOKEN"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_scfg = SecretsConfig::load(&valid_path).unwrap();
+        assert!(validate_secrets(&valid_scfg, &cfg).is_empty());
+
+        let invalid_path = dir.join("invalid.json");
+        fs::write(
+            &invalid_path,
+            serde_json::to_string(&json!({
+                "vaults": {
+                    "org-a": {
+                        "vaultId": "b".repeat(64),
+                        "hosts": ["host-a"],
+                        "description": "Org A",
+                        "backup": {
+                            "opVault": "  ",
+                            "tokenRef": "op://control/op-backup/token"
+                        }
+                    }
+                },
+                "items": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let invalid_scfg = SecretsConfig::load(&invalid_path).unwrap();
+        let errs = validate_secrets(&invalid_scfg, &cfg);
+        assert!(errs.iter().any(|e| e.contains("backup.opVault: must be non-empty")));
+        assert!(errs.iter().any(|e| e.contains("backup.tokenRef: must start with 'deadbolt://'")));
+
+        let bad_ref_path = dir.join("bad_ref.json");
+        fs::write(
+            &bad_ref_path,
+            serde_json::to_string(&json!({
+                "vaults": {
+                    "org-a": {
+                        "vaultId": "b".repeat(64),
+                        "hosts": ["host-a"],
+                        "description": "Org A",
+                        "backup": {
+                            "opVault": "backup-org-a",
+                            "tokenRef": "deadbolt://missing/op-backup/token"
+                        }
+                    }
+                },
+                "items": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bad_ref_scfg = SecretsConfig::load(&bad_ref_path).unwrap();
+        let errs = validate_secrets(&bad_ref_scfg, &cfg);
+        assert!(errs.iter().any(|e| e.contains("unknown vault 'missing'")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_backup_digest_is_deterministic_and_sensitive() {
+        let mut s1 = BTreeMap::new();
+        s1.insert("api_key".to_string(), "v1".to_string());
+        s1.insert("db_url".to_string(), "v2".to_string());
+
+        let mut s2 = BTreeMap::new();
+        s2.insert("db_url".to_string(), "v2".to_string());
+        s2.insert("api_key".to_string(), "v1".to_string());
+
+        let plain = BTreeMap::from([("NODE_ENV".to_string(), "production".to_string())]);
+        let used = vec!["app__api".to_string()];
+
+        let d1 = compute_backup_digest(&s1, &plain, "desc", &used, "admin");
+        let d2 = compute_backup_digest(&s2, &plain, "desc", &used, "admin");
+        assert_eq!(d1.len(), 64);
+        assert_eq!(d1, d2);
+
+        let mut s_val_changed = s1.clone();
+        s_val_changed.insert("api_key".to_string(), "v1-new".to_string());
+        assert_ne!(d1, compute_backup_digest(&s_val_changed, &plain, "desc", &used, "admin"));
+
+        assert_ne!(d1, compute_backup_digest(&s1, &plain, "desc2", &used, "admin"));
+        assert_ne!(
+            d1,
+            compute_backup_digest(&s1, &plain, "desc", &["other".to_string()], "admin")
+        );
+        assert_ne!(d1, compute_backup_digest(&s1, &plain, "desc", &used, "rotate"));
+    }
+
+    #[test]
+    fn build_op_secure_note_payload_structure() {
+        let secrets = BTreeMap::from([("api_key".to_string(), "super-secret".to_string())]);
+        let plain = BTreeMap::from([("APP_ENV".to_string(), "prod".to_string())]);
+        let used = vec!["app__api".to_string(), "app__worker".to_string()];
+        let payload = build_op_secure_note_payload(
+            "app__api",
+            "org-a",
+            &secrets,
+            &plain,
+            "API service credentials",
+            &used,
+            "Team dashboard",
+            "deadbeef",
+        );
+
+        assert_eq!(payload["title"], "app__api");
+        assert_eq!(payload["category"], "SECURE_NOTE");
+        assert_eq!(payload["tags"], json!(["managed/fleet", "deadbolt/org-a"]));
+
+        let fields = payload["fields"].as_array().unwrap();
+        let find = |id: &str| fields.iter().find(|f| f["id"] == id).unwrap();
+
+        let notes = find("notesPlain");
+        assert_eq!(notes["type"], "STRING");
+        assert_eq!(notes["purpose"], "NOTES");
+        let notes_val = notes["value"].as_str().unwrap();
+        assert!(notes_val.contains("Description: API service credentials"));
+        assert!(notes_val.contains("Used in: app__api, app__worker"));
+        assert!(notes_val.contains("How to obtain: Team dashboard"));
+
+        let sha = find("meta_sha256");
+        assert_eq!(sha["type"], "STRING");
+        assert_eq!(sha["value"], "deadbeef");
+
+        let api = find("api_key");
+        assert_eq!(api["type"], "CONCEALED");
+        assert_eq!(api["label"], "api_key");
+        assert_eq!(api["value"], "super-secret");
+
+        let env = find("APP_ENV");
+        assert_eq!(env["type"], "STRING");
+        assert_eq!(env["label"], "APP_ENV");
+        assert_eq!(env["value"], "prod");
     }
 }

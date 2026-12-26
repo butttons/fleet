@@ -996,6 +996,28 @@ impl FleetConfig {
     }
 }
 
+/// Optional one-way cold-backup mirroring config (`Deadbolt -> 1Password`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VaultBackupConfig {
+    #[serde(rename = "opVault")]
+    pub op_vault: String,
+    #[serde(rename = "tokenRef")]
+    pub token_ref: String,
+}
+
+/// Parse a `deadbolt://<vault>/<item>/<field>` reference into its three segments.
+pub fn parse_deadbolt_ref(raw: &str) -> Option<(&str, &str, &str)> {
+    let rest = raw.strip_prefix("deadbolt://")?;
+    let mut parts = rest.split('/');
+    let vault = parts.next()?.trim();
+    let item = parts.next()?.trim();
+    let field = parts.next()?.trim();
+    if parts.next().is_some() || vault.is_empty() || item.is_empty() || field.is_empty() {
+        return None;
+    }
+    Some((vault, item, field))
+}
+
 /// Deadbolt vault entry in `secrets.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Vault {
@@ -1003,6 +1025,8 @@ pub struct Vault {
     pub vault_id: String,
     pub hosts: Vec<String>,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<VaultBackupConfig>,
 }
 
 /// Describes an individual environment key in `secrets.json`.

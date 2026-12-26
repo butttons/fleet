@@ -1,9 +1,124 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{FleetConfig, matches_host_scope};
+use crate::manifest::{FleetConfig, SecretsConfig, matches_host_scope};
 use crate::types::{ObservedHost, ToolProbeStatus};
+
+/// Maximum age before cold backups are flagged stale by `fleet doctor` (7 days).
+pub const SECRETS_BACKUP_MAX_AGE_HOURS: i64 = 168;
+
+/// Per-vault cold-backup state stored in `secrets-backup.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VaultBackupState {
+    #[serde(rename = "lastBackupAt")]
+    pub last_backup_at: String,
+    #[serde(rename = "backedUp", default)]
+    pub backed_up: usize,
+    #[serde(default)]
+    pub unchanged: usize,
+}
+
+/// Non-secret cold-backup state persisted at `~/.local/state/fleet/secrets-backup.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretsBackupState {
+    #[serde(rename = "lastBackupAt")]
+    pub last_backup_at: String,
+    #[serde(default)]
+    pub vaults: BTreeMap<String, VaultBackupState>,
+}
+
+/// Default path for the non-secret cold-backup state file (`$XDG_STATE_HOME/fleet/secrets-backup.json`).
+pub fn default_backup_state_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join(".local").join("state")
+        });
+    base.join("fleet").join("secrets-backup.json")
+}
+
+/// Load `secrets-backup.json` if it exists; returns `Ok(None)` when missing.
+pub fn load_backup_state(path: &Path) -> Result<Option<SecretsBackupState>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let state: SecretsBackupState =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(state))
+}
+
+/// Persist `secrets-backup.json`, creating parent directories as needed.
+pub fn save_backup_state(path: &Path, state: &SecretsBackupState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+    }
+    let mut json = serde_json::to_string_pretty(state)?;
+    json.push('\n');
+    fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Check whether secrets cold backups are stale (> `max_age_hours` or never run) for `host_name`.
+///
+/// Only emits an issue when `scfg` has at least one vault with `backup: Some(...)`
+/// assigned to `host_name` (or when `host_name` has the `control` vault).
+pub fn evaluate_backup_staleness(
+    scfg: &SecretsConfig,
+    host_name: &str,
+    state: Option<&SecretsBackupState>,
+    now: DateTime<Utc>,
+    max_age_hours: i64,
+) -> Option<String> {
+    let has_backup_vaults = scfg.vaults.values().any(|v| v.backup.is_some());
+    if !has_backup_vaults {
+        return None;
+    }
+    let relevant_host = scfg
+        .vaults
+        .get("control")
+        .is_some_and(|v| v.hosts.iter().any(|h| h == host_name))
+        || scfg
+            .vaults
+            .values()
+            .any(|v| v.backup.is_some() && v.hosts.iter().any(|h| h == host_name));
+    if !relevant_host {
+        return None;
+    }
+
+    let Some(st) = state else {
+        return Some(
+            "secrets cold backup stale (last: never) -> run: fleet secrets backup".to_string(),
+        );
+    };
+    let parsed = DateTime::parse_from_rfc3339(&st.last_backup_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok();
+    let Some(last) = parsed else {
+        return Some(
+            "secrets cold backup stale (last: invalid timestamp) -> run: fleet secrets backup"
+                .to_string(),
+        );
+    };
+    let age = now.signed_duration_since(last);
+    if age > Duration::hours(max_age_hours) {
+        let days = age.num_days().max(0);
+        return Some(format!(
+            "secrets cold backup stale (last: {days}d ago) -> run: fleet secrets backup"
+        ));
+    }
+    None
+}
 
 /// Tools eligible for `fleet upgrade --only <tool>` in execution order.
 pub const DEFAULT_UPGRADE_TOOLS: &[&str] = &[

@@ -24,7 +24,7 @@ commands:
   projects pull [name] [--cwd <P>] [--dry-run]  safe fast-forward pull
   upgrade [--host <H>] [--only <T>] [--latest] [--dry-run]
   uninstall [tools...] [--only <T>] [--host <H>] [--dry-run] [--purge]
-  secrets <validate|status|sync|hydrate|run|push>
+  secrets <validate|status|sync|backup|hydrate|run|push>
   daemon [--data-dir <P>] [--as <H>]        run iroh mesh + Unix IPC daemon
   init | join <ticket> | invite             bootstrap or inspect mesh DocTicket
   publish-desired [--data-dir <P>]          push desired config files to mesh
@@ -74,29 +74,34 @@ next: fleet validate && fleet sync --local
 ";
 
 const GUIDE_SECRETS: &str = "\
-fleet secrets — Deadbolt manifest validation, sync, hydration & execution
+fleet secrets — Deadbolt manifest validation, sync, backup, hydration & run
 usage:
   fleet secrets validate                    validate secrets.json against fleet.json
   fleet secrets status [--host <host>]      compare Deadbolt vaults/items (masked only)
   fleet secrets sync [--dry-run] [--vault V] [--item I]
+  fleet secrets backup [--dry-run] [--vault V] [--item I] [--force] [--json]
   fleet secrets hydrate <target> [--dir <repo-root>]
   fleet secrets run <item> -- <cmd...>      exec command with injected env vars
-  fleet secrets push <vault> <item> [--file <KEY=VALUE>]
+  fleet secrets push <vault> <item> [--file <KEY=VALUE>] [--no-backup]
 flags:
-  --dry-run   preview sync items without reading or writing secret values
-  --vault     limit sync to a single Deadbolt vault name
-  --item      limit sync to a single item name
+  --dry-run   preview sync/backup items without writing secret values
+  --vault     limit sync/backup to a single Deadbolt vault name
+  --item      limit sync/backup to a single item name
+  --force     re-write 1Password Secure Notes even when meta_sha256 matches
+  --json      emit structured JSON output on backup
+  --no-backup skip automatic best-effort cold backup after push
   --dir       override target repo root for hydrate
   --file      read KEY=VALUE pairs from file instead of stdin on push
   --host      target host from fleet.json for status (default: local)
 exit codes:
   0  success / manifest valid / all items aligned (or child cmd exit code on run)
-  1  validation error, missing vault/item, Deadbolt error, or drift
+  1  validation error, missing vault/item, Deadbolt/op error, or drift
 pitfalls:
   - secrets.json stores metadata/refs only — never raw secret values
+  - backup uses OP_SERVICE_ACCOUNT_TOKEN from Deadbolt tokenRef (never interactive op)
+  - backup never deletes items from 1Password; push auto-mirrors best-effort
   - always pass `--` before command flags in `fleet secrets run <item> -- cmd`
   - push reads stdin if --file is omitted; never echo secrets in terminal logs
-  - validate checks both vaults.<v>.hosts and items.<i>.vault references
 next: fleet secrets validate && fleet secrets status
 ";
 

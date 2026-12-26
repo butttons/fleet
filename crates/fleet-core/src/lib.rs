@@ -3,15 +3,17 @@ pub mod manifest;
 pub mod types;
 
 pub use doctor::{
-    DEFAULT_UPGRADE_TOOLS, DoctorHostState, DoctorShellState, evaluate_doctor, is_upgrade_tool,
+    DEFAULT_UPGRADE_TOOLS, DoctorHostState, DoctorShellState, SECRETS_BACKUP_MAX_AGE_HOURS,
+    SecretsBackupState, VaultBackupState, default_backup_state_path, evaluate_backup_staleness,
+    evaluate_doctor, is_upgrade_tool, load_backup_state, save_backup_state,
 };
 pub use manifest::{
     Account, FleetConfig, GitConfig, GitSigningConfig, GitUserConfig, Host, HostPaseoMeta,
     KeyMeta, PaseoAdapter, Paths, Profile, Project, ProjectInstance, SecretItem,
     SecretsConfig, ShellConfig, SkillsConfig, ToolConfig, ToolFile, ToolUninstall,
-    ToolUpgrade, Vault,
+    ToolUpgrade, Vault, VaultBackupConfig,
     VersionsConfig, expand_home_path, expected_project_dest, matches_host_scope,
-    matches_mcp_host_scope, normalize_repo,
+    matches_mcp_host_scope, normalize_repo, parse_deadbolt_ref,
 };
 pub use types::{
     McpServerStatus, McpStatus, ObservedHost, ObservedPlugin, ObservedProject, RepoSignal,
@@ -858,6 +860,130 @@ mod tests {
         let alerts = evaluate_doctor(&cfg, &states, Some("aaa1111"), None);
         assert!(alerts.contains(&"[host-a] alpha-cli 1.1.0 != pinned 1.2.0 -> run: fleet upgrade --host host-a --only alpha-cli".to_string()));
         assert!(alerts.contains(&"[host-a] static-only 0.4.0 != pinned 0.5.0".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_backup_config_deserialization_and_deadbolt_ref_parse() {
+        let dir = make_temp_dir("vault-backup");
+        let path = dir.join("secrets.json");
+        let json = serde_json::json!({
+            "vaults": {
+                "org-a": {
+                    "vaultId": "v_org_a",
+                    "hosts": ["host-a"],
+                    "description": "Org A",
+                    "backup": {
+                        "opVault": "backup-org-a",
+                        "tokenRef": "deadbolt://control/op-backup/org_a_token"
+                    }
+                },
+                "plain": {
+                    "vaultId": "v_plain",
+                    "hosts": ["host-a"],
+                    "description": "No backup"
+                }
+            },
+            "items": {}
+        });
+        fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let scfg = SecretsConfig::load(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let backup = scfg.vaults["org-a"].backup.as_ref().expect("backup present");
+        assert_eq!(backup.op_vault, "backup-org-a");
+        assert_eq!(backup.token_ref, "deadbolt://control/op-backup/org_a_token");
+        assert!(scfg.vaults["plain"].backup.is_none());
+
+        assert_eq!(
+            parse_deadbolt_ref(&backup.token_ref),
+            Some(("control", "op-backup", "org_a_token"))
+        );
+        assert_eq!(parse_deadbolt_ref("op://vault/item/field"), None);
+        assert_eq!(parse_deadbolt_ref("deadbolt://only/two"), None);
+        assert_eq!(parse_deadbolt_ref("deadbolt://a/b/c/d"), None);
+        assert_eq!(parse_deadbolt_ref("deadbolt://a//c"), None);
+    }
+
+    #[test]
+    fn backup_state_round_trip_and_staleness_threshold() {
+        let dir = make_temp_dir("backup-state");
+        let state_path = dir.join("state").join("secrets-backup.json");
+        assert!(load_backup_state(&state_path).unwrap().is_none());
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let fresh_ts = (now - chrono::Duration::hours(120)).to_rfc3339();
+        let stale_ts = (now - chrono::Duration::hours(169)).to_rfc3339();
+
+        let state = SecretsBackupState {
+            last_backup_at: fresh_ts.clone(),
+            vaults: BTreeMap::from([(
+                "org-a".to_string(),
+                VaultBackupState {
+                    last_backup_at: fresh_ts.clone(),
+                    backed_up: 3,
+                    unchanged: 7,
+                },
+            )]),
+        };
+        save_backup_state(&state_path, &state).unwrap();
+        let loaded = load_backup_state(&state_path).unwrap().expect("saved state");
+        assert_eq!(loaded, state);
+
+        let secrets_path = dir.join("secrets.json");
+        let scfg_json = serde_json::json!({
+            "vaults": {
+                "org-a": {
+                    "vaultId": "v_org_a",
+                    "hosts": ["host-a"],
+                    "description": "Org A",
+                    "backup": {
+                        "opVault": "backup-org-a",
+                        "tokenRef": "deadbolt://control/op-backup/org_a_token"
+                    }
+                }
+            },
+            "items": {}
+        });
+        fs::write(&secrets_path, serde_json::to_string_pretty(&scfg_json).unwrap()).unwrap();
+        let scfg = SecretsConfig::load(&secrets_path).unwrap();
+
+        // Missing state -> stale (never)
+        let msg = evaluate_backup_staleness(&scfg, "host-a", None, now, SECRETS_BACKUP_MAX_AGE_HOURS);
+        assert_eq!(
+            msg.as_deref(),
+            Some("secrets cold backup stale (last: never) -> run: fleet secrets backup")
+        );
+
+        // Fresh state (5d old) -> None
+        assert!(
+            evaluate_backup_staleness(&scfg, "host-a", Some(&loaded), now, SECRETS_BACKUP_MAX_AGE_HOURS)
+                .is_none()
+        );
+
+        // Stale state (>7d old) -> issue with days ago
+        let mut stale_state = loaded.clone();
+        stale_state.last_backup_at = stale_ts;
+        let stale_msg = evaluate_backup_staleness(
+            &scfg,
+            "host-a",
+            Some(&stale_state),
+            now,
+            SECRETS_BACKUP_MAX_AGE_HOURS,
+        );
+        assert_eq!(
+            stale_msg.as_deref(),
+            Some("secrets cold backup stale (last: 7d ago) -> run: fleet secrets backup")
+        );
+
+        // Unrelated host without backup vault or control vault -> None
+        assert!(
+            evaluate_backup_staleness(&scfg, "host-b", None, now, SECRETS_BACKUP_MAX_AGE_HOURS)
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

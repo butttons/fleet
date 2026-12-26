@@ -16,8 +16,9 @@ use fleet_cli::sync_cmd::run_sync;
 use fleet_cli::uninstall::run_uninstall;
 use fleet_cli::upgrade::run_upgrade;
 use fleet_core::{
-    DoctorHostState, FleetConfig, ObservedHost, Paths, SecretsConfig, evaluate_doctor,
-    expected_project_dest, normalize_repo,
+    DoctorHostState, FleetConfig, ObservedHost, Paths, SECRETS_BACKUP_MAX_AGE_HOURS,
+    SecretsConfig, default_backup_state_path, evaluate_backup_staleness, evaluate_doctor,
+    expected_project_dest, load_backup_state, normalize_repo,
 };
 use fleet_mesh::{FleetDocMeta, MeshNode};
 use fleet_reconcile::{PullOutcome, ShimStatus, install_git_shim, pull_repo_ff_only};
@@ -228,6 +229,24 @@ enum SecretsAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
+    /// Mirror Deadbolt vaults to 1Password Secure Notes (one-way cold backup)
+    Backup {
+        /// Preview backup actions without writing to 1Password
+        #[arg(long)]
+        dry_run: bool,
+        /// Filter to a single Deadbolt vault
+        #[arg(long)]
+        vault: Option<String>,
+        /// Filter to a single item name
+        #[arg(long)]
+        item: Option<String>,
+        /// Re-write items even when meta_sha256 matches
+        #[arg(long)]
+        force: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Push KEY=VALUE pairs from file or stdin into Deadbolt as :secret fields
     Push {
         /// Target Deadbolt vault name
@@ -237,6 +256,9 @@ enum SecretsAction {
         /// Path to KEY=VALUE file (defaults to stdin)
         #[arg(long)]
         file: Option<String>,
+        /// Skip automatic best-effort cold backup after pushing
+        #[arg(long)]
+        no_backup: bool,
     },
 }
 
@@ -643,7 +665,28 @@ async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
     } else {
         Some(order.as_slice())
     };
-    let alerts = evaluate_doctor(&cfg, &states, cockpit_rev.as_deref(), scope);
+    let mut alerts = evaluate_doctor(&cfg, &states, cockpit_rev.as_deref(), scope);
+
+    // Check secrets cold-backup staleness on the local host when secrets.json defines backup vaults.
+    let secrets_path = agents_dir.join("secrets.json");
+    if secrets_path.exists()
+        && let Ok(scfg) = SecretsConfig::load(&secrets_path)
+    {
+        let local_host = resolve_local_host_name(&agents_dir);
+        let state = load_backup_state(&default_backup_state_path())
+            .ok()
+            .flatten();
+        if let Some(msg) = evaluate_backup_staleness(
+            &scfg,
+            &local_host,
+            state.as_ref(),
+            chrono::Utc::now(),
+            SECRETS_BACKUP_MAX_AGE_HOURS,
+        ) {
+            alerts.push(format!("[{local_host}] {msg}"));
+        }
+    }
+
     print!("{}", format_doctor_output(&order, &alerts, stdout_is_tty()));
     Ok(alerts.is_empty())
 }
@@ -1073,9 +1116,91 @@ async fn main() -> ExitCode {
                 Ok(code) => std::process::exit(code),
                 Err(err) => Err(err),
             },
-            SecretsAction::Push { vault, item, file } => {
-                secrets::run_push(&agents_dir, &vault, &item, file.as_deref())
-            }
+            SecretsAction::Backup {
+                dry_run,
+                vault,
+                item,
+                force,
+                json,
+            } => match secrets::run_backup(
+                &agents_dir,
+                dry_run,
+                vault.as_deref(),
+                item.as_deref(),
+                force,
+                None,
+            ) {
+                Ok(rep) => {
+                    if json {
+                        match serde_json::to_string_pretty(&rep) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else if stdout_is_tty() {
+                        let rows: Vec<Vec<String>> = rep
+                            .items
+                            .iter()
+                            .map(|it| {
+                                vec![
+                                    it.vault.clone(),
+                                    it.op_vault.clone(),
+                                    it.item.clone(),
+                                    it.action.clone(),
+                                    it.reason.clone().unwrap_or_else(|| "-".to_string()),
+                                ]
+                            })
+                            .collect();
+                        if !rows.is_empty() {
+                            print_table(&["VAULT", "OP_VAULT", "ITEM", "ACTION", "REASON"], &rows);
+                        }
+                        let prefix = if rep.dry_run { "dry-run: " } else { "" };
+                        println!(
+                            "{prefix}backed_up={} unchanged={} skipped={} errors={}",
+                            rep.backed_up, rep.unchanged, rep.skipped, rep.errors
+                        );
+                        if rep.dry_run {
+                            println!("Next: fleet secrets backup");
+                        } else if rep.errors > 0 {
+                            println!("Next: fleet secrets validate");
+                        }
+                    } else {
+                        for it in &rep.items {
+                            let reason = it
+                                .reason
+                                .as_deref()
+                                .map(|r| format!(" reason=\"{r}\""))
+                                .unwrap_or_default();
+                            println!(
+                                "{} item={} op_vault={} action={}{reason}",
+                                it.vault, it.item, it.op_vault, it.action
+                            );
+                        }
+                        let status = if rep.ok { "ok" } else { "err" };
+                        let next = if rep.dry_run {
+                            "fleet secrets backup"
+                        } else if rep.errors > 0 {
+                            "fleet secrets validate"
+                        } else {
+                            "fleet doctor"
+                        };
+                        println!(
+                            "{status} dry_run={} backed_up={} unchanged={} skipped={} errors={} next={next}",
+                            rep.dry_run, rep.backed_up, rep.unchanged, rep.skipped, rep.errors
+                        );
+                    }
+                    Ok(rep.ok)
+                }
+                Err(err) => Err(err),
+            },
+            SecretsAction::Push {
+                vault,
+                item,
+                file,
+                no_backup,
+            } => secrets::run_push(&agents_dir, &vault, &item, file.as_deref(), no_backup),
         },
         Commands::Accounts { host } => FleetConfig::load(agents_dir.join("fleet.json"))
             .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
