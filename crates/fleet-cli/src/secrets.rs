@@ -49,7 +49,7 @@ struct DeadboltStatusProbe {
 }
 
 const SKIP_FIELDS: &[&str] = &[
-    "id", "title", "name", "type", "vault", "tags", "favorite", "created", "updated", "notes",
+    "id", "label", "title", "name", "type", "vault", "tags", "favorite", "created", "updated", "notes",
 ];
 
 const REMOTE_SECRETS_PROBE_PY: &str = r#"import json, os, re, shutil, subprocess, sys
