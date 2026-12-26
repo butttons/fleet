@@ -1657,17 +1657,19 @@ pub fn build_op_secure_note_payload(
         }),
     ];
     for (k, v) in secret_fields {
+        let upper = k.to_ascii_uppercase();
         fields.push(json!({
-            "id": k,
-            "label": k,
+            "id": upper,
+            "label": upper,
             "type": "CONCEALED",
             "value": v
         }));
     }
     for (k, v) in plain_fields {
+        let upper = k.to_ascii_uppercase();
         fields.push(json!({
-            "id": k,
-            "label": k,
+            "id": upper,
+            "label": upper,
             "type": "STRING",
             "value": v
         }));
@@ -1996,18 +1998,21 @@ pub fn run_backup(
             let mut plain_fields: BTreeMap<String, String> = imeta
                 .plain
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
                 .collect();
             let mut read_err = None;
             for f in &raw_fields {
                 match deadbolt_get_field(&db, vname, db_item_id, f) {
                     Ok(val) => {
-                        if let Some((pk, _)) =
-                            imeta.plain.iter().find(|(pk, _)| pk.eq_ignore_ascii_case(f))
+                        let upper = f.to_ascii_uppercase();
+                        if imeta
+                            .plain
+                            .keys()
+                            .any(|pk| pk.eq_ignore_ascii_case(f))
                         {
-                            plain_fields.insert(pk.clone(), val);
+                            plain_fields.insert(upper, val);
                         } else {
-                            secret_fields.insert(f.clone(), val);
+                            secret_fields.insert(upper, val);
                         }
                     }
                     Err(e) => {
@@ -2437,9 +2442,9 @@ PLAIN=hello
         assert_eq!(sha["type"], "STRING");
         assert_eq!(sha["value"], "deadbeef");
 
-        let api = find("api_key");
+        let api = find("API_KEY");
         assert_eq!(api["type"], "CONCEALED");
-        assert_eq!(api["label"], "api_key");
+        assert_eq!(api["label"], "API_KEY");
         assert_eq!(api["value"], "super-secret");
 
         let env = find("APP_ENV");
