@@ -1030,7 +1030,7 @@ async fn handle_reveal(State(h): State<Arc<DeadboltState>>, body: Bytes) -> Resp
     };
     let ref_uri = format!("deadbolt://{vault}/{target}/{}", req.field);
     let (code, out, stderr) = match h
-        .run(DEADBOLT_CMD_TIMEOUT, None, &["-v", &vault, "read", &ref_uri])
+        .run(DEADBOLT_CMD_TIMEOUT, None, &["read", &ref_uri])
         .await
     {
         Ok(r) => r,
