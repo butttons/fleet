@@ -12,7 +12,33 @@ export const VaultInfo = Schema.Struct({
   itemCount: Schema.Number,
   isDefault: Schema.Boolean
 })
-export const Status = Schema.Struct({ locked: Schema.Boolean, version: Schema.String, vaults: Schema.Array(VaultInfo) })
+export const SyncPeer = Schema.Struct({
+  name: Schema.String,
+  id: Schema.String,
+  ok: Schema.Boolean,
+  status: Schema.String,
+  error: Schema.NullOr(Schema.String)
+})
+export const SyncState = Schema.Struct({
+  state: Schema.Literals(["up_to_date", "drift", "error", "unknown"]),
+  hasDrift: Schema.Boolean,
+  summary: Schema.String,
+  lastSyncedAt: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+  peersTotal: Schema.Number,
+  peersOnline: Schema.Number,
+  parkedCount: Schema.Number,
+  sealedCount: Schema.Number,
+  vaultErrors: Schema.Array(Schema.String),
+  peers: Schema.Array(SyncPeer)
+})
+export type SyncState = typeof SyncState.Type
+export const Status = Schema.Struct({
+  locked: Schema.Boolean,
+  version: Schema.String,
+  vaults: Schema.Array(VaultInfo),
+  sync: Schema.NullOr(SyncState)
+})
 export type Status = typeof Status.Type
 
 export const ItemRow = Schema.Struct({
@@ -103,6 +129,34 @@ const json = (method: string, body: unknown): RequestInit => ({
   body: JSON.stringify(body)
 })
 
+const decodeSyncState = (u: unknown): SyncState | null => {
+  if (!isRecord(u)) return null
+  const rawState = str(u.state)
+  const state: SyncState["state"] =
+    rawState === "up_to_date" || rawState === "drift" || rawState === "error" ? rawState : "unknown"
+  const lastSyncedAt = typeof u.lastSyncedAt === "string" && u.lastSyncedAt !== "" ? u.lastSyncedAt : null
+  const lastError = typeof u.lastError === "string" && u.lastError !== "" ? u.lastError : null
+  return {
+    state,
+    hasDrift: u.hasDrift === true,
+    summary: str(u.summary),
+    lastSyncedAt,
+    lastError,
+    peersTotal: count(u.peersTotal),
+    peersOnline: count(u.peersOnline),
+    parkedCount: count(u.parkedCount),
+    sealedCount: count(u.sealedCount),
+    vaultErrors: strings(u.vaultErrors),
+    peers: list(u.peers).filter(isRecord).map((p) => ({
+      name: str(p.name),
+      id: str(p.id),
+      ok: p.ok === true,
+      status: str(p.status),
+      error: typeof p.error === "string" && p.error !== "" ? p.error : null
+    }))
+  }
+}
+
 export const getStatus = () =>
   call("status", (b): Status | null =>
     Array.isArray(b.vaults)
@@ -114,7 +168,8 @@ export const getStatus = () =>
           peers: count(v.peersConnected),
           itemCount: count(v.itemCount),
           isDefault: v.isDefault === true
-        }))
+        })),
+        sync: decodeSyncState(b.sync)
       }
       : null)
 

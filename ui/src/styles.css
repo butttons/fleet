@@ -350,8 +350,12 @@ button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .v-vault { display: flex; flex-shrink: 0; align-items: center; gap: 6px; padding-inline: 9px; }
 .v-count { color: var(--dim); font-weight: 400; }
 .v-actions { display: flex; align-items: center; gap: 16px; }
-.v-sync { display: flex; align-items: center; gap: 6px; height: 32px; padding-inline: 10px; border: 1px solid var(--hairline); border-radius: 6px; color: var(--dim); }
-.v-sync button { margin-left: 4px; }
+.v-sync { display: flex; align-items: center; gap: 6px; height: 32px; padding-inline: 10px; border: 1px solid var(--hairline); border-radius: 6px; color: var(--dim); max-width: 360px; }
+.v-sync p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-sync.is-error { border-color: color-mix(in srgb, var(--alert) 45%, var(--hairline)); color: var(--alert); }
+.v-sync.is-drift { border-color: color-mix(in srgb, var(--warn) 45%, var(--hairline)); color: var(--ink); }
+.v-sync button { margin-left: 4px; flex-shrink: 0; }
+.v-sync .v-strong:disabled { color: var(--dim); font-weight: 500; opacity: 0.75; }
 .v-lock, .v-create { display: flex; align-items: center; gap: 8px; color: var(--dim); }
 .v-strong { position: relative; color: var(--ink); font-weight: 600; }
 .v-strong::after { content: ""; position: absolute; inset: -10px -6px; }

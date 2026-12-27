@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -138,14 +139,76 @@ pub struct ParsedShowItem {
     pub how_to_obtain: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeadboltSyncPeer {
+    pub name: String,
+    pub id: String,
+    pub ok: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeadboltSyncState {
+    /// "up_to_date" | "drift" | "error" | "unknown"
+    pub state: String,
+    pub has_drift: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub peers_total: usize,
+    #[serde(default)]
+    pub peers_online: usize,
+    #[serde(default)]
+    pub parked_count: usize,
+    #[serde(default)]
+    pub sealed_count: usize,
+    #[serde(default)]
+    pub vault_errors: Vec<String>,
+    #[serde(default)]
+    pub peers: Vec<DeadboltSyncPeer>,
+}
+
+#[derive(Debug, Default)]
+struct SyncTracker {
+    last_synced_at: Option<String>,
+    last_error: Option<String>,
+    last_peers: Vec<DeadboltSyncPeer>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedStatusJson {
+    locked: bool,
+    version: String,
+    peers_total: usize,
+    peers_online: usize,
+    parked_count: usize,
+    sealed_count: usize,
+    vault_errors: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct DeadboltState {
     paths: FleetPaths,
+    sync_tracker: Arc<RwLock<SyncTracker>>,
 }
 
 impl DeadboltState {
     pub fn new(paths: FleetPaths) -> Arc<Self> {
-        Arc::new(Self { paths })
+        Arc::new(Self {
+            paths,
+            sync_tracker: Arc::new(RwLock::new(SyncTracker::default())),
+        })
     }
 
     fn exe(&self) -> Result<PathBuf, String> {
@@ -362,6 +425,246 @@ fn deadbolt_cmd_error(exit_code: i32, stderr: &str, fallback: &str) -> Response 
     }
 }
 
+fn now_rfc3339_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_rfc3339_utc(secs)
+}
+
+fn parse_status_json(output: &str) -> Option<ParsedStatusJson> {
+    let v: Value = serde_json::from_str(output.trim()).ok()?;
+    let st = v.get("status")?.as_object()?;
+    let unlocked = st.get("unlocked").and_then(Value::as_bool).unwrap_or(false);
+    let version = st
+        .get("version")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let peers_total = st.get("peers").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let peers_online = st.get("peers_online").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let mut parked_count = 0usize;
+    let mut sealed_count = 0usize;
+    let mut vault_errors = Vec::new();
+
+    if let Some(vaults) = v.get("vaults").and_then(Value::as_array) {
+        for entry in vaults {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            if let Some(parked) = obj.get("parked").and_then(Value::as_array) {
+                parked_count += parked.len();
+            }
+            if let Some(sealed) = obj.get("sealed").and_then(Value::as_u64) {
+                sealed_count += sealed as usize;
+            }
+            if let Some(vobj) = obj.get("vault").and_then(Value::as_object)
+                && let Some(err) = vobj
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let name = vobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vault");
+                vault_errors.push(format!("{name}: {err}"));
+            }
+        }
+    } else if let Some(vaults) = st.get("vaults").and_then(Value::as_array) {
+        for vobj in vaults.iter().filter_map(Value::as_object) {
+            if let Some(err) = vobj
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let name = vobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vault");
+                vault_errors.push(format!("{name}: {err}"));
+            }
+        }
+    }
+
+    Some(ParsedStatusJson {
+        locked: !unlocked,
+        version,
+        peers_total,
+        peers_online,
+        parked_count,
+        sealed_count,
+        vault_errors,
+    })
+}
+
+fn parse_sync_counts(status: &str) -> (Option<u64>, Option<u64>) {
+    let mut sent = None;
+    let mut received = None;
+    let mut tokens = status.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "sent" {
+            sent = tokens.next().and_then(|n| n.parse::<u64>().ok());
+        } else if tok == "received" {
+            received = tokens.next().and_then(|n| n.parse::<u64>().ok());
+        }
+    }
+    (sent, received)
+}
+
+pub fn parse_sync_output(output: &str) -> Vec<DeadboltSyncPeer> {
+    let mut peers = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim().to_string();
+        let id = parts[1].trim().to_string();
+        let status = parts[2..].join(" ").trim().to_string();
+        if name.is_empty() || status.is_empty() {
+            continue;
+        }
+        let lower = status.to_ascii_lowercase();
+        let ok = lower == "ok" || lower.starts_with("ok ");
+        let (sent, received) = parse_sync_counts(&lower);
+        let error = if ok {
+            None
+        } else {
+            let trimmed = status
+                .strip_prefix("error:")
+                .or_else(|| status.strip_prefix("err:"))
+                .or_else(|| status.strip_prefix("failed:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&status);
+            Some(trimmed.to_string())
+        };
+        peers.push(DeadboltSyncPeer {
+            name,
+            id,
+            ok,
+            status,
+            sent,
+            received,
+            error,
+        });
+    }
+    peers
+}
+
+pub fn format_sync_error(
+    peers: &[DeadboltSyncPeer],
+    stderr: &str,
+    stdout: &str,
+    fallback: &str,
+) -> String {
+    let failed: Vec<String> = peers
+        .iter()
+        .filter(|p| !p.ok)
+        .map(|p| {
+            let msg = p.error.as_deref().unwrap_or(&p.status);
+            format!("{}: {msg}", p.name)
+        })
+        .collect();
+    if !failed.is_empty() {
+        return failed.join("; ");
+    }
+    for text in [stderr, stdout] {
+        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn compute_sync_state(
+    locked: bool,
+    peers_total: usize,
+    peers_online: usize,
+    parked_count: usize,
+    sealed_count: usize,
+    vault_errors: &[String],
+    tracker: &SyncTracker,
+) -> DeadboltSyncState {
+    let offline_peers = peers_total.saturating_sub(peers_online);
+    let has_drift = parked_count > 0
+        || sealed_count > 0
+        || !vault_errors.is_empty()
+        || (peers_total > 0 && offline_peers > 0);
+    let has_peer_err = tracker.last_peers.iter().any(|p| !p.ok);
+    let effective_error = tracker.last_error.clone().or_else(|| {
+        if has_peer_err {
+            Some(format_sync_error(
+                &tracker.last_peers,
+                "",
+                "",
+                "peer sync failed",
+            ))
+        } else {
+            None
+        }
+    });
+
+    let (state, summary) = if locked {
+        ("unknown".to_string(), "Locked".to_string())
+    } else if let Some(ref err) = effective_error {
+        ("error".to_string(), err.clone())
+    } else if has_drift {
+        let mut parts = Vec::new();
+        if !vault_errors.is_empty() {
+            parts.push(format!(
+                "{} vault {}",
+                vault_errors.len(),
+                if vault_errors.len() == 1 {
+                    "error"
+                } else {
+                    "errors"
+                }
+            ));
+        }
+        if parked_count > 0 {
+            parts.push(format!("{parked_count} parked"));
+        }
+        if sealed_count > 0 {
+            parts.push(format!("{sealed_count} sealed"));
+        }
+        if offline_peers > 0 {
+            parts.push(format!(
+                "{offline_peers} {} offline",
+                if offline_peers == 1 { "peer" } else { "peers" }
+            ));
+        }
+        ("drift".to_string(), parts.join(", "))
+    } else if tracker.last_synced_at.is_some() || peers_total > 0 {
+        ("up_to_date".to_string(), "Up to date".to_string())
+    } else {
+        ("unknown".to_string(), "Not synced".to_string())
+    };
+
+    DeadboltSyncState {
+        state,
+        has_drift,
+        summary,
+        last_synced_at: tracker.last_synced_at.clone(),
+        last_error: effective_error,
+        peers_total,
+        peers_online,
+        parked_count,
+        sealed_count,
+        vault_errors: vault_errors.to_vec(),
+        peers: tracker.last_peers.clone(),
+    }
+}
+
 fn decode_json_bytes<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, Response> {
     if bytes.len() > MAX_JSON_BODY {
         return Err(json_response(
@@ -560,33 +863,60 @@ pub fn router(state: Arc<DeadboltState>) -> Router {
 }
 
 async fn handle_status(State(h): State<Arc<DeadboltState>>) -> Response {
-    let (ver_code, ver_out, _) = match h.run(DEADBOLT_CMD_TIMEOUT, None, &["--version"]).await {
-        Ok(r) => r,
-        Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({"error": e})),
-    };
-    let version = if ver_code == 0 {
-        ver_out.trim().to_string()
-    } else {
-        String::new()
-    };
+    let mut version = String::new();
+    let mut locked = false;
+    let mut peers_total = 0usize;
+    let mut peers_online = 0usize;
+    let mut parked_count = 0usize;
+    let mut sealed_count = 0usize;
+    let mut vault_errors: Vec<String> = Vec::new();
+    let mut got_json_status = false;
 
-    let (st_code, st_out, st_err) = match h.run(DEADBOLT_CMD_TIMEOUT, None, &["status"]).await {
-        Ok(r) => r,
-        Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({"error": e})),
-    };
-    let mut locked = st_code == 3;
-    for raw in st_out.lines() {
-        let line = raw.trim().to_lowercase();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "locked" {
-            locked = true;
-        }
-        break;
+    if let Ok((st_code, st_out, _)) = h
+        .run(DEADBOLT_CMD_TIMEOUT, None, &["status", "--json"])
+        .await
+        && (st_code == 0 || st_code == 3)
+        && let Some(parsed) = parse_status_json(&st_out)
+    {
+        locked = parsed.locked || st_code == 3;
+        version = parsed.version;
+        peers_total = parsed.peers_total;
+        peers_online = parsed.peers_online;
+        parked_count = parsed.parked_count;
+        sealed_count = parsed.sealed_count;
+        vault_errors = parsed.vault_errors;
+        got_json_status = true;
     }
-    if st_code != 0 && st_code != 3 {
-        return deadbolt_cmd_error(st_code, &st_err, "failed to read deadbolt status");
+
+    if version.is_empty() {
+        let (ver_code, ver_out, _) = match h.run(DEADBOLT_CMD_TIMEOUT, None, &["--version"]).await {
+            Ok(r) => r,
+            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({"error": e})),
+        };
+        if ver_code == 0 {
+            version = ver_out.trim().to_string();
+        }
+    }
+
+    if !got_json_status {
+        let (st_code, st_out, st_err) = match h.run(DEADBOLT_CMD_TIMEOUT, None, &["status"]).await {
+            Ok(r) => r,
+            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({"error": e})),
+        };
+        locked = st_code == 3;
+        for raw in st_out.lines() {
+            let line = raw.trim().to_lowercase();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "locked" {
+                locked = true;
+            }
+            break;
+        }
+        if st_code != 0 && st_code != 3 {
+            return deadbolt_cmd_error(st_code, &st_err, "failed to read deadbolt status");
+        }
     }
 
     let mut vaults = Vec::new();
@@ -629,7 +959,28 @@ async fn handle_status(State(h): State<Arc<DeadboltState>>) -> Response {
             vaults[idx].peers_connected = peers;
             vaults[idx].item_count = count;
         }
+        if !got_json_status {
+            peers_total = vaults
+                .iter()
+                .map(|v| v.devices.saturating_sub(1))
+                .max()
+                .unwrap_or(0);
+            peers_online = vaults.iter().map(|v| v.peers_connected).max().unwrap_or(0);
+        }
     }
+
+    let sync = {
+        let tracker = h.sync_tracker.read().await;
+        compute_sync_state(
+            locked,
+            peers_total,
+            peers_online,
+            parked_count,
+            sealed_count,
+            &vault_errors,
+            &tracker,
+        )
+    };
 
     json_response(
         StatusCode::OK,
@@ -637,6 +988,7 @@ async fn handle_status(State(h): State<Arc<DeadboltState>>) -> Response {
             "locked": locked,
             "version": version,
             "vaults": vaults,
+            "sync": sync,
         }),
     )
 }
@@ -1247,17 +1599,65 @@ async fn handle_import_env(State(h): State<Arc<DeadboltState>>, body: Bytes) -> 
 async fn handle_sync(State(h): State<Arc<DeadboltState>>) -> Response {
     let (code, out, stderr) = match h.run(DEADBOLT_SYNC_TIMEOUT, None, &["sync"]).await {
         Ok(r) => r,
-        Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({"error": e})),
+        Err(e) => {
+            let sync = {
+                let mut tracker = h.sync_tracker.write().await;
+                tracker.last_error = Some(e.clone());
+                compute_sync_state(false, 0, 0, 0, 0, &[], &tracker)
+            };
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": e, "sync": sync}),
+            );
+        }
     };
-    if code != 0 {
-        return deadbolt_cmd_error(code, &stderr, "failed to sync deadbolt");
+    let peers = parse_sync_output(&out);
+    let has_failed_peer = peers.iter().any(|p| !p.ok);
+    if code != 0 || has_failed_peer {
+        let msg = if code == 3 {
+            "deadbolt store is locked".to_string()
+        } else {
+            format_sync_error(&peers, &stderr, &out, "deadbolt sync failed")
+        };
+        let status = match code {
+            3 => StatusCode::LOCKED,
+            4 => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        let sync = {
+            let mut tracker = h.sync_tracker.write().await;
+            tracker.last_error = Some(msg.clone());
+            if !peers.is_empty() {
+                tracker.last_peers = peers.clone();
+            }
+            let total = peers.len();
+            let online = peers.iter().filter(|p| p.ok).count();
+            compute_sync_state(code == 3, total, online, 0, 0, &[], &tracker)
+        };
+        return json_response(
+            status,
+            json!({"error": msg, "peers": peers, "sync": sync}),
+        );
     }
+
     let output = if !out.trim().is_empty() {
         out.trim()
     } else {
         stderr.trim()
     };
-    json_response(StatusCode::OK, json!({"ok": true, "output": output}))
+    let now = now_rfc3339_utc();
+    let sync = {
+        let mut tracker = h.sync_tracker.write().await;
+        tracker.last_synced_at = Some(now);
+        tracker.last_error = None;
+        tracker.last_peers = peers.clone();
+        let total = peers.len();
+        compute_sync_state(false, total, total, 0, 0, &[], &tracker)
+    };
+    json_response(
+        StatusCode::OK,
+        json!({"ok": true, "output": output, "peers": peers, "sync": sync}),
+    )
 }
 
 async fn handle_lock(State(h): State<Arc<DeadboltState>>) -> Response {
@@ -1475,5 +1875,82 @@ meta_used_in            cf-mono, api-worker
             name: "app".to_string(),
         }];
         assert_eq!(resolve_exact_item_id(&rows, "app"), None);
+    }
+
+    #[test]
+    fn test_parse_sync_output_and_format_error() {
+        let out = "\
+host-a\t40f065a1\tok sent 2 received 1
+host-b\tc5f8a7aa\ttimeout after 10s
+host-c\te22f1d15\terror: connection refused
+";
+        let peers = parse_sync_output(out);
+        assert_eq!(peers.len(), 3);
+        assert!(peers[0].ok);
+        assert_eq!(peers[0].sent, Some(2));
+        assert_eq!(peers[0].received, Some(1));
+        assert_eq!(peers[0].error, None);
+        assert!(!peers[1].ok);
+        assert_eq!(peers[1].error.as_deref(), Some("timeout after 10s"));
+        assert!(!peers[2].ok);
+        assert_eq!(peers[2].error.as_deref(), Some("connection refused"));
+
+        let err = format_sync_error(&peers, "", out, "fallback");
+        assert_eq!(
+            err,
+            "host-b: timeout after 10s; host-c: connection refused"
+        );
+    }
+
+    #[test]
+    fn test_parse_status_json_and_compute_sync_state() {
+        let raw = r#"{
+            "status": {
+                "unlocked": true,
+                "version": "0.0.0-test",
+                "peers": 3,
+                "peers_online": 2,
+                "vaults": [
+                    {"name": "app", "error": null}
+                ]
+            },
+            "vaults": [
+                {"parked": ["frame-1"], "sealed": 2, "vault": {"name": "app", "error": null}}
+            ]
+        }"#;
+        let parsed = parse_status_json(raw).expect("valid status json");
+        assert!(!parsed.locked);
+        assert_eq!(parsed.version, "0.0.0-test");
+        assert_eq!(parsed.peers_total, 3);
+        assert_eq!(parsed.peers_online, 2);
+        assert_eq!(parsed.parked_count, 1);
+        assert_eq!(parsed.sealed_count, 2);
+        assert!(parsed.vault_errors.is_empty());
+
+        let clean = compute_sync_state(false, 3, 3, 0, 0, &[], &SyncTracker::default());
+        assert_eq!(clean.state, "up_to_date");
+        assert!(!clean.has_drift);
+        assert_eq!(clean.summary, "Up to date");
+
+        let drifted = compute_sync_state(false, 3, 2, 1, 2, &[], &SyncTracker::default());
+        assert_eq!(drifted.state, "drift");
+        assert!(drifted.has_drift);
+        assert_eq!(drifted.summary, "1 parked, 2 sealed, 1 peer offline");
+
+        let errored = compute_sync_state(
+            false,
+            3,
+            3,
+            0,
+            0,
+            &[],
+            &SyncTracker {
+                last_synced_at: Some("2026-01-01T00:00:00Z".into()),
+                last_error: Some("host-b: timeout after 10s".into()),
+                last_peers: Vec::new(),
+            },
+        );
+        assert_eq!(errored.state, "error");
+        assert_eq!(errored.summary, "host-b: timeout after 10s");
     }
 }

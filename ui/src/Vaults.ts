@@ -63,6 +63,7 @@ const Model = Schema.Struct({
   busy: Schema.Array(Str),
   away: Schema.Boolean,
   syncedAt: Schema.NullOr(Schema.Number),
+  syncError: Schema.NullOr(Str),
   now: Schema.Number,
   serial: Schema.Number,
   toast: Schema.NullOr(Schema.Struct({ id: Schema.Number, text: Str, bad: Schema.Boolean, undo: Schema.NullOr(Undo) }))
@@ -346,6 +347,7 @@ export const Vaults = definition.make({
       busy: [],
       away: false,
       syncedAt: null,
+      syncError: null,
       now: 0,
       serial: 0,
       toast: null
@@ -360,8 +362,17 @@ export const Vaults = definition.make({
       if (status.locked) {
         return $.evolve({ ...noItem, ...noPanel, phase: "ready", status, items: null, itemsError: null, vault: m.vault })
       }
+      const serverSyncedMs = status.sync?.lastSyncedAt ? Date.parse(status.sync.lastSyncedAt) : NaN
+      const nextSyncedAt = Number.isFinite(serverSyncedMs) ? serverSyncedMs : m.syncedAt
+      const nextSyncError = status.sync ? status.sync.lastError : m.syncError
       const vault = status.vaults.find((v) => v.name === m.vault) ?? status.vaults.find((v) => v.isDefault) ?? status.vaults[0]
-      const next = $.evolve({ phase: "ready", status, vault: vault?.name ?? null })
+      const next = $.evolve({
+        phase: "ready",
+        status,
+        vault: vault?.name ?? null,
+        syncedAt: nextSyncedAt,
+        syncError: nextSyncError
+      })
       return vault !== undefined && (m.items === null || vault.name !== m.vault) && m.itemsError === null
         ? next.run(LoadItems.make({ vault: vault.name }))
         : next
@@ -575,7 +586,7 @@ export const Vaults = definition.make({
           say(reload(next.evolve({ ...noPanel, revealed: [] })), `Imported ${entries.length} ${entries.length === 1 ? "key" : "keys"} into ${item}`),
         Sync: () => {
           const at = Date.now()
-          const step = next.evolve({ syncedAt: at, now: at }).run(LoadStatus.make({}))
+          const step = next.evolve({ syncedAt: at, syncError: null, now: at }).run(LoadStatus.make({}))
           return m.vault === null ? step : step.run(LoadItems.make({ vault: m.vault }))
         },
         Lock: () =>
@@ -593,6 +604,9 @@ export const Vaults = definition.make({
       const next = $.evolve({ busy: (b) => b.filter((k) => k !== busyKey(action)) })
       if (action._tag === "Unlock") {
         return next.evolve({ passphrase: blank, unlockError: why }).run(HtmlCommand.focus(PassInput, silent))
+      }
+      if (action._tag === "Sync") {
+        return say(next.evolve({ syncError: why }).run(LoadStatus.make({})), why, true)
       }
       return say(
         next.run(LoadStatus.make({})),
@@ -690,6 +704,34 @@ const TopBar = (h: H, m: Model) => {
   const vault = status?.vaults.find((v) => v.name === m.vault)
   const peers = vault?.peers ?? 0
   const syncing = isBusy(m, "Sync")
+  const sync = status?.sync ?? null
+  const syncErr = m.syncError ?? sync?.lastError ?? null
+  const hasError = !syncing && syncErr !== null
+  const hasDrift = !syncing && !hasError && sync?.hasDrift === true
+  const isUpToDate = !syncing && !hasError && !hasDrift && sync?.state === "up_to_date"
+  const peerText = `${peers} ${peers === 1 ? "peer" : "peers"}`
+  const syncLabel = syncing
+    ? `${peerText} · Syncing`
+    : hasError
+    ? syncErr
+    : hasDrift
+    ? `${peerText} · ${sync?.summary || "Out of sync"}`
+    : isUpToDate
+    ? `${peerText} · Up to date${m.syncedAt === null ? "" : ` · ${ago(m.syncedAt, m.now)}`}`
+    : `${peerText}${m.syncedAt === null ? "" : ` · Synced ${ago(m.syncedAt, m.now)}`}`
+  const syncTitle = syncing
+    ? "Syncing with peers..."
+    : hasError
+    ? `Sync failed: ${syncErr}`
+    : hasDrift
+    ? `Pending drift: ${sync?.summary || "out of sync"}`
+    : isUpToDate
+    ? m.syncedAt === null
+      ? "All peers are up to date"
+      : `All peers are up to date (last synced ${ago(m.syncedAt, m.now)})`
+    : "Sync with peers"
+  const syncButtonLabel = syncing ? "Syncing" : hasError ? "Retry" : isUpToDate ? "Up to date" : "Sync"
+  const dotClass = hasError ? "dot-down" : hasDrift || peers === 0 ? "dot-stale" : "dot-ok"
   return h.header.class("v-top").children(
     h.div.class("v-brand").children(
       ViewSwitch(h, "vaults", () => Message.ClickedFleet()),
@@ -717,12 +759,13 @@ const TopBar = (h: H, m: Model) => {
         ),
         unlocked
           ? h.div.class("v-actions").children(
-            h.div.class("v-sync").children(
-              h.span.class("dot", peers > 0 ? "dot-ok" : "dot-stale").attr("aria-hidden", "true"),
-              h.p.attr("role", "status").children(
-                `${peers} ${peers === 1 ? "peer" : "peers"}${syncing ? " · Syncing" : m.syncedAt === null ? "" : ` · Synced ${ago(m.syncedAt, m.now)}`}`
-              ),
-              h.button.class("v-strong").attr("type", "button").disabled(syncing).on("click", Message.ClickedSync()).children("Sync")
+            h.div.class("v-sync", hasError && "is-error", hasDrift && "is-drift").attr("title", syncTitle).children(
+              h.span.class("dot", dotClass).attr("aria-hidden", "true"),
+              h.p.attr("role", "status").children(syncLabel),
+              h.button.class("v-strong").attrs({ type: "button", title: syncTitle })
+                .disabled(syncing || isUpToDate)
+                .on("click", Message.ClickedSync())
+                .children(syncButtonLabel)
             ),
             h.div.class("v-lock").children(h.p.children("Unlocked"), button(h, "Lock", Message.ClickedLock(), "v-strong")),
             h.div.class("v-create").children(
