@@ -929,7 +929,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "fleet-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-mesh"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "futures-lite",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-reconcile"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "fleet-core",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-ui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "axum",
