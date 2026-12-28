@@ -98,6 +98,11 @@ fleet service status
 # Inspect live status and drift across all joined hosts
 fleet status
 fleet doctor
+
+# Force an on-demand re-probe (sync and upgrade also refresh local fleetd best-effort)
+fleet refresh
+fleet status --refresh
+fleet doctor --refresh
 ```
 
 #### Deadbolt secrets (`secrets.json`)

@@ -90,6 +90,17 @@ pub async fn send_request(data_dir: &Path, req: &IpcRequest) -> Result<IpcRespon
     Ok(resp)
 }
 
+/// Best-effort send `IpcRequest::Refresh` to the local `fleetd` socket.
+///
+/// Returns `Some(message)` when the daemon acknowledges with `IpcResponse::Ok`,
+/// and `None` when the daemon is not running, unreachable, or returns an error.
+pub async fn try_refresh(data_dir: &Path) -> Option<String> {
+    match send_request(data_dir, &IpcRequest::Refresh).await {
+        Ok(IpcResponse::Ok { message }) => Some(message),
+        _ => None,
+    }
+}
+
 /// Serve a single IPC client connection using newline-delimited JSON.
 pub async fn handle_stream<F, Fut>(stream: UnixStream, handler: F) -> Result<()>
 where
@@ -122,4 +133,80 @@ where
         .context("write IPC response")?;
     writer.flush().await.context("flush IPC response")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::net::UnixListener;
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let dir = PathBuf::from("/tmp").join(format!("fl-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn refresh_request_roundtrip_and_try_refresh_ok() {
+        let dir = temp_data_dir("refresh-ok");
+        let sock = socket_path(&dir);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_stream(stream, |req| async move {
+                assert!(matches!(req, IpcRequest::Refresh));
+                IpcResponse::Ok {
+                    message: "refreshed observed/host-a (rev=abc1234)".to_string(),
+                }
+            })
+            .await
+            .unwrap();
+        });
+
+        let msg = try_refresh(&dir).await;
+        assert_eq!(
+            msg.as_deref(),
+            Some("refreshed observed/host-a (rev=abc1234)")
+        );
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_refresh_returns_none_on_daemon_error() {
+        let dir = temp_data_dir("refresh-err");
+        let sock = socket_path(&dir);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_stream(stream, |req| async move {
+                assert!(matches!(req, IpcRequest::Refresh));
+                IpcResponse::Error {
+                    message: "probe failed".to_string(),
+                }
+            })
+            .await
+            .unwrap();
+        });
+
+        assert_eq!(try_refresh(&dir).await, None);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_refresh_returns_none_when_daemon_absent() {
+        let dir = temp_data_dir("refresh-absent");
+        assert!(!socket_path(&dir).exists());
+        assert_eq!(try_refresh(&dir).await, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

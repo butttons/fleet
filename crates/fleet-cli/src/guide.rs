@@ -14,8 +14,9 @@ const GUIDE_OVERVIEW: &str = "\
 fleet — declarative P2P fleet orchestrator & reconciler
 global: --agents-dir <PATH> (or $FLEET_AGENTS_DIR, default ~/.agents)
 commands:
-  status [--json] [--data-dir <P>]          live host table (compact when piped)
-  doctor [--data-dir <P>]                   check pins, drift, and auth vs fleet.json
+  status [--json] [--refresh] [--data-dir <P>] live host table (compact when piped)
+  doctor [--refresh] [--data-dir <P>]          check pins, drift, and auth vs fleet.json
+  refresh [--local] [--host <H>] [--data-dir <P>]  re-probe daemon snapshot(s)
   validate                                  validate fleet.json and secrets.json
   sync [--local] [--as <H>] [--host <H>]    rsync ~/.agents & apply fleet.json
   accounts [--host <H>]                     canonical account matrix (compact piped)
@@ -57,6 +58,7 @@ what local sync applies:
   - profiles, MCP config, settings, and tools.<name>.files templates
   - git identity & signing (or cleans legacy co-author artifacts)
   - writes .fleet-rev stamp with host key
+  - best-effort refreshes local fleetd snapshot (silent if daemon absent)
 projects sync & pull:
   fleet projects status [--host <h1,h2>]    verify disk git origins & Paseo state
   fleet projects sync [--host <h>] [--dry-run]
@@ -138,8 +140,9 @@ next: fleet upgrade --dry-run
 const GUIDE_DOCTOR: &str = "\
 fleet doctor — check observed host snapshots vs fleet.json pins & drift
 usage:
-  fleet doctor [--data-dir <path>]
-  fleet status [--json] [--data-dir <path>]
+  fleet doctor [--refresh] [--data-dir <path>]
+  fleet status [--json] [--refresh] [--data-dir <path>]
+  fleet refresh [--local] [--host <h1,h2>] [--data-dir <path>]
   fleet validate
 what doctor checks:
   - pinned versions (harnesses, ades, tools) vs observed host snapshots
@@ -147,6 +150,8 @@ what doctor checks:
   - auth / service health reported in observed snapshots
 data source:
   - queries running fleet daemon via Unix IPC for all mesh hosts
+  - --refresh asks local fleetd to re-probe first (silent if daemon absent)
+  - sync/upgrade auto-refresh local fleetd best-effort after running
   - if daemon is not running, probes local host only and logs a note to stderr
 exit codes:
   0  no issues found across checked hosts
@@ -174,6 +179,7 @@ usage:
   fleet daemon [--data-dir <path>] [--as <H>] run mesh node + Unix IPC server
   fleet service install [--data-dir <P>] [--as <H>]
   fleet service uninstall | status
+  fleet refresh [--local] [--host <h1,h2>] [--data-dir <P>]  re-probe observed state
   fleet publish-desired [--data-dir <path>]   publish fleet.json, SYSTEM.md, secrets.json, skills/
   fleet emit-push [--cwd <P>] [--repo R] [--branch B] [--sha S] [--data-dir <P>]
   fleet install-git-shim                      install ~/.local/bin/git push-signal shim
