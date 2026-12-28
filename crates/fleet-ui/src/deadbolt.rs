@@ -1796,20 +1796,20 @@ mod tests {
     fn test_parse_deadbolt_show() {
         let out = "\
 type                    note
-label                   cf-mono__api-worker
+label                   acme-app__api-worker
 id                      0816
-tags                    cf-mono, managed/fleet
+tags                    acme-app, managed/fleet
 android_private_key     ••••••••
 public_endpoint         https://api.example.com
 meta_description        Primary API worker
 meta_how_to_obtain      1Password vault
-meta_used_in            cf-mono, api-worker
+meta_used_in            acme-app, api-worker
 ";
         let got = parse_deadbolt_show(out);
         assert_eq!(got.id, "0816");
-        assert_eq!(got.name, "cf-mono__api-worker");
+        assert_eq!(got.name, "acme-app__api-worker");
         assert_eq!(got.item_type, "note");
-        assert_eq!(got.tags, vec!["cf-mono", "managed/fleet"]);
+        assert_eq!(got.tags, vec!["acme-app", "managed/fleet"]);
         assert_eq!(got.fields.len(), 2);
         assert_eq!(got.fields[0].name, "android_private_key");
         assert_eq!(got.fields[0].env_key, "ANDROID_PRIVATE_KEY");
@@ -1829,7 +1829,7 @@ meta_used_in            cf-mono, api-worker
         assert!(FIELD_RE.is_match("api_key"));
         assert!(!FIELD_RE.is_match("API_KEY"));
         assert!(!FIELD_RE.is_match("1abc"));
-        assert!(NAME_RE.is_match("cf-mono__api-worker"));
+        assert!(NAME_RE.is_match("acme-app__api-worker"));
         assert!(!NAME_RE.is_match("../evil"));
         assert!(TYPE_RE.is_match("note"));
         assert!(!TYPE_RE.is_match("Note"));

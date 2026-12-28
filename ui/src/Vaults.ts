@@ -983,7 +983,7 @@ const NewItem = (h: H, m: Model) => {
     h.div.class("v-panel-grid").children(
       h.label.children("Name", h.input.ref(NameInput).class("v-input", "is-mono").attrs({ placeholder: "project__sub", autocomplete: "off", autocapitalize: "off", spellcheck: "false" })
         .value(draft.name).on("input", ({ value }) => Message.UpdatedDraft({ ...draft, name: value }))),
-      h.label.children("Tags", h.input.class("v-input").attrs({ placeholder: "cf-mono, infra", autocomplete: "off", autocapitalize: "off", spellcheck: "false" })
+      h.label.children("Tags", h.input.class("v-input").attrs({ placeholder: "acme-app, infra", autocomplete: "off", autocapitalize: "off", spellcheck: "false" })
         .value(draft.tags).on("input", ({ value }) => Message.UpdatedDraft({ ...draft, tags: value }))),
       h.label.children("Type", h.select.class("v-input").value(draft.type)
         .on("change", ({ value }) => Message.UpdatedDraft({ ...draft, type: value }))
