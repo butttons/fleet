@@ -21,7 +21,9 @@ use fleet_core::{
     expected_project_dest, load_backup_state, normalize_repo,
 };
 use fleet_mesh::{FleetDocMeta, MeshNode};
-use fleet_reconcile::{PullOutcome, ShimStatus, install_git_shim, pull_repo_ff_only};
+use fleet_reconcile::{
+    PullOutcome, SSH_DEFAULT_OPTS, ShimStatus, install_git_shim, pull_repo_ff_only,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -89,11 +91,28 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+        /// Ask the local fleet daemon to refresh observed state first
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
     /// Check observed fleet snapshots against fleet.json pinned versions, drift, and auth
     Doctor {
+        /// Ask the local fleet daemon to refresh observed state first
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Ask fleet daemon(s) to re-probe and republish observed snapshots
+    Refresh {
+        /// Only refresh the local fleet daemon (no SSH)
+        #[arg(long)]
+        local: bool,
+        /// Comma-separated host filter
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -558,7 +577,15 @@ async fn cmd_emit_push(
     }
 }
 
-async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Result<()> {
+async fn cmd_status(
+    json: bool,
+    refresh: bool,
+    data_dir: PathBuf,
+    agents_dir: PathBuf,
+) -> Result<()> {
+    if refresh {
+        let _ = ipc::try_refresh(&data_dir).await;
+    }
     let (observed, from_daemon) = fetch_observed_or_local(&data_dir, &agents_dir).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&observed)?);
@@ -639,9 +666,12 @@ async fn cmd_status(json: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Resul
     Ok(())
 }
 
-async fn cmd_doctor(data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
+async fn cmd_doctor(refresh: bool, data_dir: PathBuf, agents_dir: PathBuf) -> Result<bool> {
     let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
         .with_context(|| format!("load {}/fleet.json", agents_dir.display()))?;
+    if refresh {
+        let _ = ipc::try_refresh(&data_dir).await;
+    }
     let (observed, from_daemon) = fetch_observed_or_local(&data_dir, &agents_dir).await?;
     let order = ordered_observed_keys(&observed, Some(&cfg));
 
@@ -896,6 +926,149 @@ fn collect_desired_files(agents_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 
+fn local_host_in_filter(
+    agents_dir: &Path,
+    as_host: Option<&str>,
+    host_filter: Option<&str>,
+) -> bool {
+    let filter = host_filter.unwrap_or("").trim();
+    if filter.is_empty() {
+        return true;
+    }
+    let Ok(cfg) = FleetConfig::load(agents_dir.join("fleet.json")) else {
+        return false;
+    };
+    let Ok((local_name, _)) = cfg.resolve_local_host(as_host.unwrap_or(""), agents_dir) else {
+        return false;
+    };
+    filter.split(',').any(|part| part.trim() == local_name)
+}
+
+async fn cmd_refresh(
+    local: bool,
+    host_filter: Option<String>,
+    data_dir: PathBuf,
+    agents_dir: PathBuf,
+) -> Result<bool> {
+    if local {
+        let sock = ipc::socket_path(&data_dir);
+        if !sock.exists() {
+            bail!(
+                "fleet daemon is not running (socket {} not found); start it with `fleet daemon` or `fleet service install`",
+                sock.display()
+            );
+        }
+        return match ipc::send_request(&data_dir, &IpcRequest::Refresh).await {
+            Ok(IpcResponse::Ok { message }) => {
+                println!("{message}");
+                Ok(true)
+            }
+            Ok(IpcResponse::Error { message }) => bail!("{message}"),
+            Ok(other) => bail!("unexpected IPC response: {other:?}"),
+            Err(err) => bail!(
+                "failed to contact fleet daemon at {}: {err:#}; ensure `fleet daemon` is running",
+                sock.display()
+            ),
+        };
+    }
+
+    let cfg = FleetConfig::load(agents_dir.join("fleet.json"))
+        .with_context(|| format!("load {}/fleet.json", agents_dir.display()))?;
+    let filter = host_filter.as_deref().unwrap_or("");
+    let selected = cfg
+        .select_hosts(filter)
+        .with_context(|| format!("select hosts for filter '{filter}'"))?;
+    let local_name = cfg
+        .resolve_local_host("", &agents_dir)
+        .map(|(n, _)| n)
+        .unwrap_or_default();
+
+    let mut all_ok = true;
+    let mut remote_targets: Vec<(String, String)> = Vec::new();
+    let mut refresh_local = false;
+
+    for h in &selected {
+        if h.name == local_name {
+            refresh_local = true;
+        } else if let Some(ssh) = h.ssh.as_deref().filter(|s| !s.is_empty()) {
+            remote_targets.push((h.name.clone(), ssh.to_string()));
+        }
+    }
+
+    if refresh_local {
+        match ipc::send_request(&data_dir, &IpcRequest::Refresh).await {
+            Ok(IpcResponse::Ok { message }) => {
+                println!("=== {local_name} [OK] ===\n  {message}");
+            }
+            Ok(IpcResponse::Error { message }) => {
+                all_ok = false;
+                println!("=== {local_name} [ERR] ===\n  {message}");
+            }
+            Ok(other) => {
+                all_ok = false;
+                println!("=== {local_name} [ERR] ===\n  unexpected IPC response: {other:?}");
+            }
+            Err(err) => {
+                all_ok = false;
+                println!("=== {local_name} [ERR] ===\n  {err:#}");
+            }
+        }
+    }
+
+    let remote_results: Vec<(String, bool, String)> = std::thread::scope(|s| {
+        let handles: Vec<_> = remote_targets
+            .iter()
+            .map(|(name, ssh)| {
+                let name = name.clone();
+                let ssh = ssh.clone();
+                s.spawn(move || {
+                    let out = Command::new("ssh")
+                        .args(SSH_DEFAULT_OPTS)
+                        .arg(&ssh)
+                        .arg("~/.local/bin/fleet refresh --local")
+                        .output();
+                    match out {
+                        Ok(o) => {
+                            let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            if !err.trim().is_empty() {
+                                if !combined.is_empty() && !combined.ends_with('\n') {
+                                    combined.push('\n');
+                                }
+                                combined.push_str(err.trim_end());
+                            }
+                            (name, o.status.success(), combined.trim().to_string())
+                        }
+                        Err(err) => (name, false, format!("ssh spawn failed: {err}")),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| ("unknown".to_string(), false, "thread panicked".to_string()))
+            })
+            .collect()
+    });
+
+    for (name, ok, output) in remote_results {
+        let status = if ok {
+            "OK"
+        } else {
+            all_ok = false;
+            "ERR"
+        };
+        println!("=== {name} [{status}] ===");
+        if !output.is_empty() {
+            println!("  {output}");
+        }
+    }
+
+    Ok(all_ok)
+}
+
 async fn cmd_publish_desired(data_dir: PathBuf, agents_dir: PathBuf) -> Result<()> {
     let sock = ipc::socket_path(&data_dir);
     if !sock.exists() {
@@ -1017,14 +1190,21 @@ async fn main() -> ExitCode {
         )
         .await
         .map(|()| true),
-        Commands::Status { json, data_dir } => {
-            cmd_status(json, resolve_data_dir(data_dir), agents_dir)
-                .await
-                .map(|()| true)
+        Commands::Status {
+            json,
+            refresh,
+            data_dir,
+        } => cmd_status(json, refresh, resolve_data_dir(data_dir), agents_dir)
+            .await
+            .map(|()| true),
+        Commands::Doctor { refresh, data_dir } => {
+            cmd_doctor(refresh, resolve_data_dir(data_dir), agents_dir).await
         }
-        Commands::Doctor { data_dir } => {
-            cmd_doctor(resolve_data_dir(data_dir), agents_dir).await
-        }
+        Commands::Refresh {
+            local,
+            host,
+            data_dir,
+        } => cmd_refresh(local, host, resolve_data_dir(data_dir), agents_dir).await,
         Commands::Validate => cmd_validate(agents_dir),
         Commands::Projects { action } => match action {
             ProjectsAction::Status { host } => {
@@ -1075,7 +1255,13 @@ async fn main() -> ExitCode {
             local,
             as_host,
             host,
-        } => run_sync(&agents_dir, local, as_host.as_deref(), host.as_deref()),
+        } => {
+            let ok = run_sync(&agents_dir, local, as_host.as_deref(), host.as_deref());
+            if ok.is_ok() && (local || local_host_in_filter(&agents_dir, as_host.as_deref(), host.as_deref())) {
+                let _ = ipc::try_refresh(&resolve_data_dir(None)).await;
+            }
+            ok
+        }
         Commands::Secrets { action } => match action {
             SecretsAction::Validate => secrets::run_validate(&agents_dir),
             SecretsAction::Status { host } => {
@@ -1215,18 +1401,24 @@ async fn main() -> ExitCode {
             only,
             latest,
             dry_run,
-        } => FleetConfig::load(agents_dir.join("fleet.json"))
-            .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
-            .and_then(|cfg| {
-                run_upgrade(
-                    &cfg,
-                    &agents_dir,
-                    host.as_deref().unwrap_or(""),
-                    only.as_deref().unwrap_or(""),
-                    latest,
-                    dry_run,
-                )
-            }),
+        } => {
+            let res = FleetConfig::load(agents_dir.join("fleet.json"))
+                .with_context(|| format!("load {}/fleet.json", agents_dir.display()))
+                .and_then(|cfg| {
+                    run_upgrade(
+                        &cfg,
+                        &agents_dir,
+                        host.as_deref().unwrap_or(""),
+                        only.as_deref().unwrap_or(""),
+                        latest,
+                        dry_run,
+                    )
+                });
+            if res.is_ok() && !dry_run && local_host_in_filter(&agents_dir, None, host.as_deref()) {
+                let _ = ipc::try_refresh(&resolve_data_dir(None)).await;
+            }
+            res
+        }
         Commands::Uninstall {
             tools,
             only,
