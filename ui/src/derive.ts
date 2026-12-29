@@ -861,6 +861,8 @@ export const attention = (s: FleetSnapshot): ReadonlyArray<Attention> => {
 
 // ── Accounts (100% manifest-driven) ────────────────────────────────────────
 
+export type AccountStatus = "signed_out" | "not_fetched" | "no_quota" | null
+
 export interface QuotaWindow {
   readonly label: string
   readonly pct: number
@@ -868,19 +870,55 @@ export interface QuotaWindow {
 }
 export interface AccountRow {
   readonly id: string
+  readonly serviceKey: string
+  readonly provider: string
   readonly icon: string
   readonly service: string
   readonly plan: string | null
   readonly identity: string
   readonly hosts: ReadonlyArray<string>
   readonly windows: ReadonlyArray<QuotaWindow>
+  readonly status: AccountStatus
 }
 
-const knownServices: Record<string, { readonly provider: string; readonly name: string; readonly icon: string }> = {
-  antigravity: { provider: "antigravity", name: "Antigravity", icon: "agy" },
-  claude: { provider: "claude", name: "Claude", icon: "claude" },
-  "opencode-go": { provider: "opencode-go", name: "OpenCode", icon: "opencode" },
-  github: { provider: "github", name: "GitHub", icon: "gh" }
+export interface AccountGroup {
+  readonly key: string
+  readonly provider: string
+  readonly name: string
+  readonly icon: string
+  readonly metered: boolean
+  readonly accounts: ReadonlyArray<AccountRow>
+}
+
+interface ServiceMeta {
+  readonly provider: string
+  readonly name: string
+  readonly icon: string
+  readonly metered: boolean
+  readonly order: number
+}
+
+const knownServices: Record<string, ServiceMeta> = {
+  antigravity: { provider: "antigravity", name: "Antigravity", icon: "agy", metered: true, order: 0 },
+  claude: { provider: "claude", name: "Claude", icon: "claude", metered: true, order: 1 },
+  "opencode-go": { provider: "opencode-go", name: "OpenCode", icon: "opencode", metered: true, order: 2 },
+  github: { provider: "github", name: "GitHub", icon: "gh", metered: false, order: 100 }
+}
+
+const serviceMetaFor = (service: string): ServiceMeta =>
+  knownServices[service] ?? {
+    provider: service,
+    name: capitalize(service),
+    icon: service,
+    metered: true,
+    order: 50
+  }
+
+export const accountStatusCell = (status: AccountStatus): Cell | null => {
+  if (status === "signed_out") return { text: "Signed out", tone: "alert" }
+  if (status === "not_fetched") return { text: "Not fetched", tone: "muted" }
+  if (status === "no_quota") return { text: "No quota reading", tone: "muted" }
+  return null
 }
 
 /** `alice@example.com` as `alice`, `Acme company key` as `Acme`. */
@@ -910,40 +948,67 @@ const quotaWindows = (windows: ReadonlyArray<UsageWindow>, from: string | null):
   )
 }
 
-export const accountRows = (s: FleetSnapshot) => {
+export const accountGroups = (s: FleetSnapshot): ReadonlyArray<AccountGroup> => {
   const hostEntries = allHosts(s)
-  const rows = Object.entries(s.manifest.accounts).flatMap(([id, account]): ReadonlyArray<AccountRow> => {
+  const byService = new Map<string, { meta: ServiceMeta; accounts: Array<AccountRow> }>()
+
+  for (const [id, account] of Object.entries(s.manifest.accounts)) {
     const hosts = hostEntries
       .filter(({ host }) => Object.values(host.accounts).includes(id))
       .map((h) => h.id)
-    if (hosts.length === 0) return []
+    if (hosts.length === 0) continue
 
-    const meta = knownServices[account.service]
-    const provider = meta?.provider ?? account.service
-    const serviceName = meta?.name ?? capitalize(account.service)
-    const icon = meta?.icon ?? account.service
-
+    const meta = serviceMetaFor(account.service)
     const reading = hosts
-      .map((host) => s.usage[host]?.providers?.find((p) => p.id === provider)?.windows ?? [])
+      .map((host) => s.usage[host]?.providers?.find((p) => p.id === meta.provider)?.windows ?? [])
       .find((windows) => windows.length > 0)
-    return [{
+    const windows = quotaWindows(reading ?? [], s.generatedAt)
+    const allHostsSignedOut = hosts.every((host) => isSignedOut(s, host, meta.icon))
+    const anyNotFetched = hosts.some(
+      (host) => s.usage[host]?.providers?.find((p) => p.id === meta.provider)?.status === "not_fetched"
+    )
+    const status: AccountStatus =
+      windows.length > 0
+        ? null
+        : allHostsSignedOut
+        ? "signed_out"
+        : anyNotFetched
+        ? "not_fetched"
+        : meta.metered
+        ? "no_quota"
+        : null
+
+    const row: AccountRow = {
       id,
-      icon,
-      service: serviceName,
+      serviceKey: account.service,
+      provider: meta.provider,
+      icon: meta.icon,
+      service: meta.name,
       plan: account.plan === undefined ? null : capitalize(account.plan),
       identity: account.identity,
       hosts,
-      windows: quotaWindows(reading ?? [], s.generatedAt)
-    }]
-  })
+      windows,
+      status
+    }
 
-  const read = rows.filter((r) => r.windows.length > 0)
-  const isLead = (r: AccountRow) => read.find((o) => o.service === r.service) === r
-  return {
-    read: [...read.filter(isLead), ...read.filter((r) => !isLead(r))],
-    // A signed-out account is already listed under Needs attention.
-    unread: rows.filter((r) => r.windows.length === 0 && !r.hosts.every((host) => isSignedOut(s, host, r.icon)))
+    const existing = byService.get(account.service)
+    if (existing) {
+      existing.accounts.push(row)
+    } else {
+      byService.set(account.service, { meta, accounts: [row] })
+    }
   }
+
+  return [...byService.entries()]
+    .sort(([, a], [, b]) => a.meta.order - b.meta.order || a.meta.name.localeCompare(b.meta.name))
+    .map(([key, { meta, accounts }]) => ({
+      key,
+      provider: meta.provider,
+      name: meta.name,
+      icon: meta.icon,
+      metered: meta.metered,
+      accounts
+    }))
 }
 
 // ── Header ──────────────────────────────────────────────────────────────────

@@ -722,7 +722,20 @@ def _probe_usage():
             rc, out, err = run([exe, "usage", "--json"], timeout=6)
             if rc == 0:
                 try:
-                    return {"source": "paseo", "raw": json.loads(out)}
+                    raw = json.loads(out)
+                    if isinstance(raw, list) and any(
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("report"), dict)
+                        and entry["report"].get("status") == "not_fetched"
+                        for entry in raw
+                    ):
+                        r_rc, r_out, _ = run([exe, "usage", "--json", "--refresh"], timeout=15)
+                        if r_rc == 0 and r_out:
+                            try:
+                                raw = json.loads(r_out)
+                            except Exception:
+                                pass
+                    return {"source": "paseo", "raw": raw}
                 except Exception:
                     pass
     agy_exe = shutil.which("agy", path=ENV["PATH"])
@@ -785,7 +798,7 @@ pub static COMBINED_PROBE_SCRIPT: LazyLock<String> =
 
 #[cfg(test)]
 mod tests {
-    use super::PROBE_SCRIPT;
+    use super::{COMBINED_PROBE_SCRIPT, PROBE_SCRIPT};
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -997,5 +1010,115 @@ mod tests {
         assert_eq!(hooks["agent-c"]["commands"]["acme-stop"], "missing");
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn python_probe_usage_refreshes_not_fetched_and_falls_back_on_error() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "fleet-ui-probe-usage-{}-{nonce}",
+            std::process::id()
+        ));
+
+        let run_case = |name: &str, script_body: &str| -> (Value, String) {
+            let home = base.join(name);
+            let bin = home.join(".local/bin");
+            fs::create_dir_all(&bin).unwrap();
+            let marker = home.join("refresh_called");
+            let fake_paseo = bin.join("paseo");
+            fs::write(
+                &fake_paseo,
+                format!("#!/bin/sh\nMARKER=\"{}\"\n{}\n", marker.display(), script_body),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_paseo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let req = json!({
+                "host_name": "node-a",
+                "host_harnesses": [],
+                "all_harnesses": [],
+                "versions": {},
+                "harness": {},
+                "tools": {},
+                "expected": [],
+                "paseo_enabled": true
+            })
+            .to_string();
+
+            let out = Command::new("python3")
+                .args(["-c", COMBINED_PROBE_SCRIPT.as_str(), &req])
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .expect("run combined probe");
+            assert!(
+                out.status.success(),
+                "case {name} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+            let calls = fs::read_to_string(&marker).unwrap_or_default();
+            (parsed["usage"].clone(), calls)
+        };
+
+        // Case 1: not_fetched triggers --refresh and returns refreshed payload
+        let (u1, calls1) = run_case(
+            "refreshed",
+            r#"if [ "$3" = "--refresh" ]; then
+  echo refreshed >> "$MARKER"
+  echo '[{"sourceId":"antigravity","report":{"status":"ok","windows":[{"label":"Gemini","remainingPct":82}]}}]'
+else
+  echo '[{"sourceId":"antigravity","report":{"status":"not_fetched","windows":[]}}]'
+fi"#,
+        );
+        assert_eq!(calls1.trim(), "refreshed");
+        assert_eq!(u1["source"], "paseo");
+        assert_eq!(u1["raw"][0]["report"]["status"], "ok");
+        assert_eq!(u1["raw"][0]["report"]["windows"][0]["remainingPct"], 82);
+
+        // Case 2: --refresh fails -> falls back to initial payload
+        let (u2, calls2) = run_case(
+            "fallback",
+            r#"if [ "$3" = "--refresh" ]; then
+  echo refreshed >> "$MARKER"
+  exit 1
+else
+  echo '[{"sourceId":"antigravity","report":{"status":"not_fetched","windows":[]}}]'
+fi"#,
+        );
+        assert_eq!(calls2.trim(), "refreshed");
+        assert_eq!(u2["source"], "paseo");
+        assert_eq!(u2["raw"][0]["report"]["status"], "not_fetched");
+
+        // Case 3: --refresh returns invalid JSON -> falls back to initial payload
+        let (u3, calls3) = run_case(
+            "invalid-json",
+            r#"if [ "$3" = "--refresh" ]; then
+  echo refreshed >> "$MARKER"
+  echo 'not-json'
+else
+  echo '[{"sourceId":"antigravity","report":{"status":"not_fetched","windows":[]}}]'
+fi"#,
+        );
+        assert_eq!(calls3.trim(), "refreshed");
+        assert_eq!(u3["source"], "paseo");
+        assert_eq!(u3["raw"][0]["report"]["status"], "not_fetched");
+
+        // Case 4: already fetched -> does not call --refresh
+        let (u4, calls4) = run_case(
+            "already-ok",
+            r#"if [ "$3" = "--refresh" ]; then
+  echo refreshed >> "$MARKER"
+fi
+echo '[{"sourceId":"claude","report":{"status":"ok","windows":[{"label":"Session","remainingPct":50}]}}]'"#,
+        );
+        assert_eq!(calls4, "");
+        assert_eq!(u4["source"], "paseo");
+        assert_eq!(u4["raw"][0]["sourceId"], "claude");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
