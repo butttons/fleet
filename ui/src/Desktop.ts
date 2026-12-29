@@ -1,6 +1,8 @@
 /** The desktop cockpit: every host as a column, with alerts, activity and quotas in a sticky rail. */
 import {
-  accountRows,
+  type AccountRow,
+  accountGroups,
+  accountStatusCell,
   adeRows,
   anyHostHasServerId,
   attention,
@@ -63,7 +65,6 @@ import {
   RowIcon,
   SectionIcon,
   ThemeToggle,
-  UnreadAccount,
   ViewSwitch,
   VisibilityBadge,
   VisibilityIcon
@@ -582,10 +583,23 @@ const ProjectsSection = (h: H, s: FleetSnapshot, group: string, hosts: ReadonlyA
   )
 }
 
+const AccountCard = (h: H, account: AccountRow) => {
+  const statusLine = account.windows.length > 0 ? null : accountStatusCell(account.status)
+  return h.div.key(account.id).class("account-card").children(
+    h.div.class("rail-head", "account-card-head").children(
+      h.h4.class("account-name", "truncate").attr("title", account.identity).children(account.identity),
+      account.plan === null ? null : h.p.class("small", "account-plan").children(account.plan)
+    ),
+    h.p.class("small", "tone-muted", "truncate").attr("title", account.hosts.join(", ")).children(account.hosts.join(", ")),
+    ...account.windows.map((w) => QuotaLine(h, w)),
+    statusLine === null ? null : h.p.class("small", "account-status", `tone-${statusLine.tone}`).children(statusLine.text)
+  )
+}
+
 const Rail = (h: H, s: FleetSnapshot) => {
   const items = attention(s)
   const activity = meshActivity(s)
-  const { read, unread } = accountRows(s)
+  const groups = accountGroups(s)
   return h.aside.class("rail").attr("aria-label", "Alerts, activity and quotas").children(
     h.section.class("rail-attention").children(
       h.div.class("rail-title").children(
@@ -628,29 +642,23 @@ const Rail = (h: H, s: FleetSnapshot) => {
         ),
         h.p.class("small").children("Remaining, resets in")
       ),
-      h.div.class("accounts-grid").children(
-        ...read.map((account) =>
-          h.div.key(account.id).class("account").children(
-            h.div.class("account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
-            h.div.class("account-body").children(
-              h.div.class("rail-head").children(
-                h.h3.class("account-name").children(account.service),
-                h.p.class("small").children([account.plan, account.hosts.length === 1 ? account.hosts[0] : null].filter((x) => x != null).join(", "))
-              ),
-              h.p.class("small", "truncate").children(account.identity),
-              account.hosts.length === 1 ? null : h.p.class("small", "truncate").children(account.hosts.join(", ")),
-              ...account.windows.map((w) => QuotaLine(h, w))
+      ...(groups.length === 0
+        ? [h.p.class("small").children("No accounts configured.")]
+        : groups.map((group) =>
+          h.div.key(group.key).class("account-group").children(
+            h.div.class("account-group-head").children(
+              h.span.class("account-group-icon").children(RowIcon(h, group.icon, 14, undefined, group.name)),
+              h.h3.class("account-group-name").children(group.name),
+              group.accounts.length > 1
+                ? h.span.class("small", "tone-muted", "account-group-count").children(`${group.accounts.length}`)
+                : null
+            ),
+            h.div.class("accounts-grid", group.accounts.length === 1 && "is-single").children(
+              ...group.accounts.map((account) => AccountCard(h, account))
             )
           )
-        )
-      )
-    ),
-    unread.length === 0
-      ? null
-      : h.section.class("rail-unread").children(
-        h.h2.class("small").children("No quota reading"),
-        ...unread.map((account) => UnreadAccount(h, account))
-      )
+        ))
+    )
   )
 }
 

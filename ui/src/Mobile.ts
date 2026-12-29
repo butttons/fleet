@@ -1,7 +1,8 @@
 /** The mobile companion: an overview, plus one tab per board section. */
 import {
   type HostEntry,
-  accountRows,
+  accountGroups,
+  accountStatusCell,
   adeRows,
   ALL,
   allHosts,
@@ -100,7 +101,7 @@ const Overview = (h: H, s: FleetSnapshot) => {
   const hosts = allHosts(s)
   const activity = meshActivity(s)
   const totals = projectTotals(projectGroups(s, ALL))
-  const { read } = accountRows(s)
+  const groups = accountGroups(s)
   const markIds = harnessMarkIds(s)
   return [
     items.length === 0
@@ -279,18 +280,33 @@ const Overview = (h: H, s: FleetSnapshot) => {
     ),
     h.section.key("quotas").class("m-quotas").children(
       h.div.class("m-head").children(
-        h.div.class("m-head-title").children(SectionIcon(h, "accounts", 16), h.h2.children("Quotas")),
+        h.div.class("m-head-title").children(SectionIcon(h, "accounts", 16), h.h2.children("Accounts")),
         h.p.class("small").children("Remaining, resets in")
       ),
-      ...(read.length === 0 ? [h.p.class("small").children("No quota readings yet.")] : read.map((account) =>
-        h.div.key(account.id).class("m-account").children(
-          h.div.class("m-account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
-          h.div.class("m-account-text").children(
-            // A service's second account goes by its login, since the service name is taken.
-            h.h3.class("truncate").children(shortIdentity(account.identity)),
-            account.plan !== null ? h.p.class("small").children(account.plan) : null
+      ...(groups.length === 0 ? [h.p.class("small").children("No accounts configured.")] : groups.map((group) =>
+        h.div.key(group.key).class("m-account-group").children(
+          h.div.class("account-group-head").children(
+            h.span.class("account-group-icon").children(RowIcon(h, group.icon, 14, undefined, group.name)),
+            h.h3.class("account-group-name").children(group.name),
+            group.accounts.length > 1
+              ? h.span.class("small", "tone-muted", "account-group-count").children(`${group.accounts.length}`)
+              : null
           ),
-          h.div.class("m-account-windows").children(...account.windows.map((w) => QuotaLine(h, w)))
+          ...group.accounts.map((account) => {
+            const statusLine = account.windows.length > 0 ? null : accountStatusCell(account.status)
+            const meta = [account.plan, account.hosts.join(", ")].filter((x) => x != null && x.length > 0).join(" · ")
+            return h.div.key(account.id).class("m-account", account.windows.length === 0 && "is-compact").children(
+              h.div.class("m-account-text").children(
+                h.h4.class("truncate").attr("title", account.identity).children(shortIdentity(account.identity)),
+                meta ? h.p.class("small", "tone-muted", "truncate").attr("title", meta).children(meta) : null
+              ),
+              account.windows.length > 0
+                ? h.div.class("m-account-windows").children(...account.windows.map((w) => QuotaLine(h, w)))
+                : statusLine !== null
+                ? h.p.class("small", "m-account-status", `tone-${statusLine.tone}`).children(statusLine.text)
+                : null
+            )
+          })
         )
       ))
     )

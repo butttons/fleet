@@ -283,15 +283,21 @@ button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .attention-detail { color: var(--dim); }
 .attention-command { color: var(--soft); font-family: var(--mono); line-height: 18px; }
 
-.rail-accounts { display: flex; flex-direction: column; gap: 18px; padding-top: 24px; border-top: 1px solid var(--hairline); }
-.accounts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 24px; align-items: start; }
+.rail-accounts { display: flex; flex-direction: column; gap: 14px; padding-top: 24px; border-top: 1px solid var(--hairline); }
+.account-group { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+.account-group:first-of-type { padding-top: 0; border-top: 0; }
+.account-group-head { display: flex; align-items: center; gap: 7px; min-height: 20px; }
+.account-group-icon { display: flex; align-items: center; flex-shrink: 0; }
+.account-group-name { font-size: 13px; font-weight: 600; line-height: 18px; color: var(--ink); }
+.account-group-count { font-variant-numeric: tabular-nums; }
+.accounts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; align-items: start; }
+.accounts-grid.is-single { grid-template-columns: minmax(0, 1fr); }
 .rail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.account { display: flex; gap: 10px; min-width: 0; }
-.account-icon { flex-shrink: 0; padding-top: 1px; }
-.account-body { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
-.account-name { font-size: 13px; font-weight: 500; line-height: 18px; }
-.account-key { font-size: 13px; line-height: 18px; }
-.rail-unread { display: flex; flex-direction: column; gap: 10px; padding-top: 16px; border-top: 1px solid var(--hairline); }
+.account-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.account-card-head { gap: 6px; }
+.account-name { font-size: 12px; font-weight: 500; line-height: 17px; color: var(--ink); min-width: 0; }
+.account-plan { flex-shrink: 0; color: var(--dim); }
+.account-status { margin-top: 2px; line-height: 16px; }
 
 /* One fixed track set, so every bar starts and ends on the same lines. */
 .quota-line { display: grid; grid-template-columns: 48px minmax(0, 1fr) 38px 54px; align-items: center; height: 16px; font-variant-numeric: tabular-nums; }
@@ -560,12 +566,15 @@ button.v-value:hover { border-color: var(--line); }
 .m-toolchain { display: flex; align-items: center; height: 22px; min-width: 0; }
 .m-toolchain-name { flex: 1; min-width: 0; font-size: 13px; line-height: 16px; }
 
-.m-quotas { display: flex; flex: 1; flex-direction: column; gap: 14px; padding: 14px 20px 20px; border-top: 1px solid var(--hairline); }
-.m-account { display: grid; grid-template-columns: 24px 84px minmax(0, 1fr); }
-.m-account-icon { padding-top: 1px; }
+.m-quotas { display: flex; flex: 1; flex-direction: column; gap: 12px; padding: 14px 20px 20px; border-top: 1px solid var(--hairline); }
+.m-account-group { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+.m-account-group:first-of-type { padding-top: 0; border-top: 0; }
+.m-account { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: start; gap: 10px; }
+.m-account.is-compact { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .m-account-text { min-width: 0; }
-.m-account-text h3 { font-size: 13px; font-weight: 500; line-height: 18px; }
-.m-account-windows { min-width: 0; padding-left: 10px; }
+.m-account-text h4 { font-size: 13px; font-weight: 500; line-height: 18px; }
+.m-account-windows { min-width: 0; }
+.m-account-status { flex-shrink: 0; white-space: nowrap; text-align: right; }
 .m-account .quota-line { height: 18px; }
 
 .m-filter { display: flex; flex-direction: column; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--hairline); }

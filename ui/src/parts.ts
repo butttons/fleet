@@ -1,7 +1,6 @@
 /** Small views shared by the desktop board and the mobile tabs. */
 import type { Html } from "effect/ui/html"
 import {
-  type AccountRow,
   ALL,
   type Attention,
   type Cell,
@@ -218,15 +217,6 @@ export const QuotaLine = (h: H, w: QuotaWindow) =>
     ),
     h.p.class("quota-pct").children(`${w.pct}%`),
     h.p.class("quota-reset").children(w.reset)
-  )
-
-export const UnreadAccount = (h: H, account: AccountRow) =>
-  h.div.key(account.id).class("account").children(
-    h.div.class("account-icon").children(RowIcon(h, account.icon, 16, undefined, account.service)),
-    h.div.children(
-      h.p.class("account-key").children(account.identity),
-      h.p.class("small").children(account.hosts.join(", "))
-    )
   )
 
 const stateWords = { ok: "ok", MISS: "missing", ERR: "unreachable", "-": "not assigned" } as const
